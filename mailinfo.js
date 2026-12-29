@@ -10,7 +10,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.3.3", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.3.4", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Finding things in text (no Outlook needed) ---------- */
@@ -294,7 +294,7 @@
     var named = ownRefs.some(function (r) { return !r.file && !r.earlier; }); ownRefs.forEach(function (r) { r.warn = named && r.file ? "not named in the email" : ""; });
     return { ownRefs: ownRefs, otherRefs: collect(everything, findOtherRefs), numbers: collect(everything, findNumbers).filter(function (n) { return !n.file || /application/.test(n.label); }),
       dates: dates, topics: collect(src, findTopics), asks: asks, forwarded: sp.forwarded, post: post, facts: collect(spoken.concat(files), findLabelled), periods: collect(spoken.concat(files), findPeriods).slice(0, 12),
-      publications: collect(files, findPublications).slice(0, 60), overview: overview(mail, sp, asks, post, dates), body: body, locate: locate };
+      publications: collect(files, findPublications).slice(0, 60), overview: overview(mail, sp, asks, post, dates), body: body, locate: locate, missing: !!mail.bodyError };
   }
 
   /* ---------- Copilot: a question to copy and a check of the pasted answer ---------- */
@@ -430,12 +430,21 @@
     var bin = atob(c.content), bytes = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); } return bytes;
   }
 
+  /** Formatted text first, plain text second, and the same again after a short wait. */
+  async function readBody(item) {
+    var mine = seq, error = "", waits = [0, 600, 1800];
+    for (var i = 0; i < waits.length && mine === seq; i++) {
+      if (waits[i]) { await new Promise(function (go) { setTimeout(go, waits[i]); }); if (mine !== seq) { break; } }
+      try { var text = htmlToText(await call(function (cb) { item.body.getAsync("html", cb); }) || ""); if (text) { return { text: text }; } } catch (e) { error = e.message; }
+      try { return { text: await call(function (cb) { item.body.getAsync("text", cb); }) || "" }; } catch (e) { error = e.message; }
+    }
+    return { error: error || "Outlook did not supply the text." };
+  }
+
   async function readMail(item) {
     var box = Office.context.mailbox;
-    var r = await Promise.all([
-      call(function (cb) { item.body.getAsync("html", cb); }).then(htmlToText).catch(function () { return ""; }).then(function (t) { return t || call(function (cb) { item.body.getAsync("text", cb); }); }).then(function (t) { return { text: t }; }, function (e) { return { error: e.message }; }),
-      supports("1.8") ? orNull(call(function (cb) { item.getAllInternetHeadersAsync(cb); })) : null
-    ]);
+    // One call after the other: the installed Outlook can fail with "internal error" when it is still busy with the email.
+    var r = [await readBody(item), supports("1.8") ? await orNull(call(function (cb) { item.getAllInternetHeadersAsync(cb); }, 8000)) : null];
     var m = /^Received:([\s\S]*?)(?=\r?\n[^\s])/im.exec(String(r[1] || "") + "\nX"), received = m ? new Date(m[1].replace(/\s+/g, " ").split(";").pop().trim()) : null;
     return {
       me: (box.userProfile && box.userProfile.emailAddress) || "", texts: [], read: [], subject: item.subject, from: item.from || {}, to: item.to || [], cc: item.cc || [], body: r[0].text || "", bodyError: r[0].error || "",
@@ -546,7 +555,7 @@
   function deadlineText(d) { return [d.days < 0 ? -d.days + " day(s) before receipt" : d.days + " day(s) after receipt", d.weekend, d.unclear, d.where, d.more ? d.more + " other deadline date(s) below" : ""].filter(Boolean).join(", "); }
 
   /** True when nothing ties the email to a case. A hint only, because a sender can forget the reference. */
-  function noCase(a) { return !a.post && !a.overview.deadline && !a.ownRefs.length && !a.otherRefs.length && !a.numbers.some(function (n) { return /application/.test(n.label); }); }
+  function noCase(a) { return !a.missing && !a.post && !a.overview.deadline && !a.ownRefs.length && !a.otherRefs.length && !a.numbers.some(function (n) { return /application/.test(n.label); }); }
 
   /** The rows at the top, also used by Copy all: [label, value, explanation, class, false when there is nothing sure to copy, source]. */
   function glanceRows(a) {
@@ -559,14 +568,14 @@
     if (o.forward) { rows.push(["Forwarded", "", o.forward]); }
     var said = /\u201c(.+?)\u201d/.exec(o.why); rows.push(["Kind", o.kind, o.why, "", false, said ? a.locate(said[1]) : null]); if (o.category) { rows.push(["Category", o.category, ""]); }
     if (a.topics.length) { rows.push(["About", "", a.topics.map(function (t) { return t.value; }).join(", ")]); }
-    if (o.kind !== "Outgoing email") { rows.push(["Reply asked", "", o.reply, /^(?:Yes|Check)/.test(o.reply) ? "strong" : ""]); }
-    if (!loose) { rows.push(o.deadline ? ["Deadline", o.deadline.shown, o.urgency + ". " + deadlineText(o.deadline), /^(?:Urgent|Due|Check)/.test(o.urgency) ? "hot" : "", !o.deadline.unclear, o.deadline.found] : ["Deadline", "", "no date found next to a deadline word"]); }
+    if (o.kind !== "Outgoing email") { rows.push(["Reply asked", "", a.missing ? "unknown, the text is missing" : o.reply, /^(?:Yes|Check)/.test(o.reply) ? "strong" : ""]); }
+    if (!loose) { rows.push(o.deadline ? ["Deadline", o.deadline.shown, o.urgency + ". " + deadlineText(o.deadline), /^(?:Urgent|Due|Check)/.test(o.urgency) ? "hot" : "", !o.deadline.unclear, o.deadline.found] : ["Deadline", "", a.missing ? "unknown, the text is missing" : "no date found next to a deadline word"]); }
     return rows;
   }
 
   function summaryText(mail, a) {
     function list(t, rows) { return rows.length ? [t + ":"].concat(rows.map(function (x) { return "  " + (x.label ? x.label + ": " : "") + x.value + (x.note || x.warn ? " [" + (x.note || x.warn) + "]" : "") + (x.where ? " (" + x.where + ")" : "") + (x.near ? ": " + x.context : ""); })) : []; }
-    return ["Subject: " + mail.subject, "From: " + person(mail.from), (mail.received ? "Received: " : "Created: ") + when(mail.received || mail.created)]
+    return (mail.bodyError ? ["INCOMPLETE: Outlook did not supply the text of this email"] : []).concat(["Subject: " + mail.subject, "From: " + person(mail.from), (mail.received ? "Received: " : "Created: ") + when(mail.received || mail.created)])
       .concat(glanceRows(a).map(function (r) { return (r[0] ? r[0] + ": " : "  ") + [r[1], r[2]].filter(Boolean).join(", "); }))
       .concat(list("Requests", a.asks), list("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; })), list("Patent numbers", a.numbers), list("Dates, not checked", a.dates), list("Periods, not calculated", a.periods), list("Case data", a.facts), list("Publications in files", a.publications),
         list("Attachments", mail.attachments.filter(function (x) { return !x.inline; }).map(function (x) { return { value: x.name }; }))).join("\n");
@@ -605,7 +614,8 @@
     }
     rows.forEach(function (r) { dl.append(el("dt", { textContent: r[0] }), el("dd", { className: r[3] || "" }, r[1] ? valueNode(r[1], sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null, r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null)); });
     app.replaceChildren(el("p", { className: "subject", textContent: mail.subject || "(no subject)" }));
-    if (mail.bodyError) { app.append(el("div", { className: "notice", textContent: "The text of this email could not be read, so this overview is incomplete. " + mail.bodyError })); }
+    var again = el("button", { type: "button", textContent: "Try again" }); again.onclick = update;
+    if (mail.bodyError) { app.append(el("div", { className: "notice", role: "status" }, el("strong", { textContent: "Incomplete: Outlook did not supply the text of this email" }), el("div", { textContent: "Only the subject and attachment names were searched. Outlook says: " + mail.bodyError }), el("div", { className: "bar" }, again))); }
     app.append(dl, bar);
     section(a.forwarded ? "Requests in the forwarded email" : a.overview.kind === "Outgoing email" ? "Requests you sent" : "Requests", a.asks.map(function (x) { var li = el("li", {}, valueNode(x.value, sourceOf(x, mail, a), "ask"), badge(x.value)); x.acts.forEach(function (t) { li.append(tag(t)); }); return li; }));
     function shown(x) { return found(x, sourceOf(x, mail, a)); }
