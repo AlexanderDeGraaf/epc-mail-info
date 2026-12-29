@@ -27,6 +27,8 @@ li:last-child { border-bottom: 0; }
 li a { color: var(--focus); margin-left: 6px; font-size: 12px; }
 .tag { display: inline-block; font-size: 11px; line-height: 16px; border-radius: 3px; padding: 0 5px; margin-left: 5px; background: #eceff3; color: #434e5c; }
 .tag.near { background: #fdeadf; color: #8a3b05; } .tag.warn { background: #fff0d6; color: #6d4700; }
+button.tag { border: 0; font-family: inherit; text-decoration: underline; text-underline-offset: 2px; } button.tag.ai { cursor: pointer; } button.tag:hover { background: #fff3c4; }
+.tech label { display: block; margin-top: 10px; } .tech input { vertical-align: -2px; }
 .tag.ai { background: #e3ebfa; color: #1b4688; cursor: help; }
 .points { list-style: disc; padding-left: 15px; } .points li { border: 0; padding: 0 0 2px; }
 .tag.ok { background: #dff1e5; color: #135c30; } .tag.bad { background: #fde7e6; color: #96201a; }

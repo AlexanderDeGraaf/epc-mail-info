@@ -4,9 +4,10 @@
  *  - Works without a server. The PDF reader (pdf.js) comes from this same website.
  *  - One exception, only after a click on "Check with Claude": this email, the text of its attachments and the found data go to the
  *    Power Automate flow that the user connected, and from there to a scheduled task of Claude. Files themselves are not sent. The flow address is typed in by the user and kept in the
- *    browser storage of this computer until the user clicks Disconnect. It is never part of this code.
+ *    browser storage of this computer until the user removes it. It is never part of this code.
  *  - Attachments are read or opened only after a click, inside this panel.
  *  - A found value opens its source in this panel. Outlook does not let an add-in with read permission mark the message itself.
+ *  - Sources can open in a second Outlook window of this same website. The text goes there through Outlook itself, not over the internet.
  *  - Copilot is not contacted. The panel only offers a prompt to copy.
  *  - Register links open only after a click, in the browser. The register then receives the patent number and nothing else.
  *  - Nothing from an email is stored. Everything disappears when another email is selected.
@@ -14,7 +15,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.8.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.9.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
@@ -461,6 +462,7 @@
   }
   // Claims, descriptions, drawings and cited publications hold nothing that this panel looks for.
   function skipped(name) { var k = fileKind(name.split("/").pop()); if (k && /^(?:Text|Drawings|Literature)$/.test(k.category)) { throw new Error(k.type.toLowerCase() + ", skipped"); } }
+  function routineFile(name) { var k = fileKind(name.split("/").pop()); return !!k && /^(?:Text|Drawings|Literature)$/.test(k.category); }
   function readable(a) { return !a.inline && a.type === "file" && /\.(pdf|docx|zip)$/i.test(a.name); }
 
   async function readAttachments(item, mail, progress, alive) {
@@ -548,7 +550,7 @@
   /** Only an address of Power Automate is accepted, so that an email can never go to another website by mistake. */
   function flowAddress(text) { try { var u = new URL(String(text).trim()); return u.protocol === "https:" && !u.username && /\.(?:api\.powerplatform\.com|logic\.azure\.com)$/.test(u.hostname) ? u.href : ""; } catch (e) { return ""; } }
 
-  // Remembered on this computer only, until Disconnect. Never in the code: this website is public.
+  // Remembered on this computer only, until the user removes it. Never in the code: this website is public.
   function remember(address) { flow = address; try { if (address) { localStorage.setItem(KEY, address); } else { localStorage.removeItem(KEY); } return localStorage.getItem(KEY) === (address || null); } catch (e) { return false; } }
   try { flow = flow || flowAddress(localStorage.getItem(KEY) || ""); } catch (e) { /* Without storage the address is kept until the panel closes. */ }
 
@@ -601,14 +603,14 @@
   /** Takes over only the agreed fields, as text. */
   function cleanAnswer(d) {
     function t(v) { return typeof v === "string" ? v.trim().slice(0, 2000) : ""; } if (!d || !Array.isArray(d.items)) { throw new Error("form"); }
-    return { role: ROLE.test(t(d.role)) ? t(d.role) : "", type: TYPES[t(d.type)] ? t(d.type) : "", samenvatting: t(d.samenvatting), document: t(d.document), gevraagd: t(d.gevraagd), let_op: t(d.let_op), unread: Array.isArray(d.unread) ? d.unread.map(t).filter(Boolean) : [],
+    return { role: ROLE.test(t(d.role)) ? t(d.role) : "", type: TYPES[t(d.type)] ? t(d.type) : "", samenvatting: t(d.samenvatting), document: t(d.document), gevraagd: t(d.gevraagd), let_op: t(d.let_op), evidence: (Array.isArray(d.evidence) ? d.evidence : []).slice(0, 40).map(function (x) { x = x || {}; return { of: t(x["for"]).toLowerCase(), quote: t(x.quote), source: t(x.source) }; }).filter(function (x) { return x.of && x.quote; }), unread: Array.isArray(d.unread) ? d.unread.map(t).filter(Boolean) : [],
       items: d.items.slice(0, 200).map(function (x) { return { id: t(x.id), field: t(x.field), verdict: t(x.verdict), value: t(x.value), quote: t(x.quote), source: t(x.source), reason: t(x.reason) }; }).filter(function (x) { return x.value && /^(?:confirmed|corrected|not_supported|added)$/.test(x.verdict); }) };
   }
 
   /** Looks up a quote. Returns {state: found or missing, open}. Claude's own word is never enough. */
   function lookUp(quote, source, mail, a) {
     function tight(t) { return bare(t).replace(/ /g, ""); }
-    var key = tight(quote), head = "Subject: " + (mail.subject || "") + "\n\n", texts = [{ name: "email", text: head + a.body }].concat(mail.read.filter(function (f) { return f.text; }).map(function (f) { return { name: f.name, text: f.text, file: f }; }));
+    var key = tight(quote), head = "Subject: " + (mail.subject || "") + "\nFrom: " + person(mail.from || {}) + "\n\n", texts = [{ name: "email", text: head + a.body }].concat(mail.read.filter(function (f) { return f.text; }).map(function (f) { return { name: f.name, text: f.text, file: f }; }));
     if (key.length < 4) { return { state: "missing" }; }
     texts.sort(function (x, y) { return (y.name === source ? 1 : 0) - (x.name === source ? 1 : 0); });
     for (var i = 0; i < texts.length; i++) {
@@ -675,11 +677,16 @@
   /** The info box after the check: what the panel found and what Claude confirmed, corrected or added, in one list. Same rows as glanceRows, with {open, links, tags, old, list} as last part. */
   function mergedRows(mail, a) {
     var c = mail.claude, ans = c.answer, base = glanceRows(a), all = review(ans, c.list, mail, a, c.part), rows = [], aside = [], kind = base.filter(function (r) { return r[0] === "Kind"; })[0], AI = ["AI", "ai", "From Claude"];
+    /** The marks behind a sentence of Claude: one button for each quote that was found, a red mark for a quote that was not. */
+    function marks(of) {
+      var list = ans.evidence.filter(function (x) { return x.of === of; }).slice(0, 4).map(function (x) { return lookUp(x.quote, x.source, mail, a); }), good = list.filter(function (x) { return x.state === "found"; });
+      var out = good.length ? good.map(function (x, i) { return ["AI" + (good.length > 1 ? " " + (i + 1) : ""), "ai", "From Claude. Click to see the source", x.open]; }) : [AI]; if (list.length > good.length) { out.push(["quote not found", "bad"]); } return out;
+    }
     var known = a.ownRefs.concat(a.otherRefs, a.numbers, a.facts), ORDER = ["Deadline", "EP&C ref.", "Their ref.", "Number", "Title", "Applicant", "Inventor", "Filing date", "Priority", "Grant date", "Costs"];
-    if (ans.samenvatting) { rows.push(["Summary", "", ans.samenvatting, "", false, null, false, { tags: [AI] }]); }
-    rows.push(ans.role ? ["Kind", ans.role + (ans.type ? ", " + ans.type.toLowerCase() : ""), a.overview.forward ? "forwarded by a colleague" : "", "", false, null, false, { tags: [AI] }] : kind);
-    if (ans.document) { rows.push(["Document", "", ans.document, "", false, null, false, { tags: [AI] }]); }
-    var ask = points(ans.gevraagd); rows.push(["Requested", "", ask.length ? "" : "nothing", "", false, null, false, { tags: [AI], list: ask }]);
+    if (ans.samenvatting) { rows.push(["Summary", "", ans.samenvatting, "", false, null, false, { tags: marks("samenvatting") }]); }
+    rows.push(ans.role ? ["Kind", ans.role + (ans.type ? ", " + ans.type.toLowerCase() : ""), a.overview.forward ? "forwarded by a colleague" : "", "", false, null, false, { tags: marks("role") }] : kind);
+    if (ans.document) { rows.push(["Document", "", ans.document, "", false, null, false, { tags: marks("document") }]); }
+    var ask = points(ans.gevraagd); rows.push(["Requested", "", ask.length ? "" : "nothing", "", false, null, false, { tags: ask.length ? [] : [AI], list: ask.map(function (x, i) { return { text: x, tags: marks("gevraagd " + (i + 1)) }; }) }]);
     all.forEach(function (r) { if (ORDER.indexOf(r.field) < 0) { ORDER.push(r.field); } });
     ORDER.forEach(function (f) {
       var n = 0, d = a.overview.deadline;
@@ -689,14 +696,14 @@
         // Extra data that only confirms the panel stays under "More from this email".
         if (own && !r.warn && x && !x.top && f !== "Deadline") { return; } if (r.verdict === "skipped" && x && !x.top && f !== "Deadline") { return; }
         if (x) { x.top = true; }
-        if (r.verdict === "confirmed") { e.tags.push(["\u2713", "ok", "Confirmed by Claude"]); } else if (r.verdict !== "skipped") { e.tags.push(AI); } if (r.verdict === "corrected") { e.old = r.old; why = r.reason; }
+        if (r.verdict === "confirmed") { e.tags.push(["\u2713", "ok", "Confirmed by Claude"]); } else if (r.verdict !== "skipped") { e.tags.push(e.open ? ["AI", "ai", "From Claude. Click to see the source", e.open] : AI); } if (r.verdict === "corrected") { e.old = r.old; why = r.reason; }
         if (r.warn) { e.tags.push([r.warn, r.verdict === "skipped" ? "warn" : "bad"]); }
         if (f === "Number") { var m = own ? x : Numbers.find(r.value)[0]; e.links = !r.warn || r.verdict === "skipped" ? m : null; }
         var hot = "";
         if (f === "Deadline") { var q = /^(\d\d)-(\d\d)-(\d{4})$/.exec(r.value), t = q && daysLeft(mail, r.value); if (t) { hot = /^Normal/.test(t.level) ? "" : "hot"; } why = [t ? t.level + ", " + t.text : "", own && d ? d.unclear : "", r.reason].filter(Boolean).join(". "); }
         rows.push([n++ ? "" : f, r.value, why, hot, true, null, false, e]);
       });
-      if (f === "Deadline" && ans.let_op) { n = n || (noCase(a) ? 0 : (rows.push([f, "", a.missing ? "unknown, the text is missing" : "not found"]), 1)); rows.push(["Note", "", ans.let_op, "strong", false, null, false, { tags: [AI] }]); return; }
+      if (f === "Deadline" && ans.let_op) { n = n || (noCase(a) ? 0 : (rows.push([f, "", a.missing ? "unknown, the text is missing" : "not found"]), 1)); rows.push(["Note", "", ans.let_op, "strong", false, null, false, { tags: marks("let_op") }]); return; }
       if (!n && (f === "EP&C ref." || f === "Deadline") && !noCase(a)) { rows.push([f, "", a.missing ? "unknown, the text is missing" : "not found"]); }
     });
     if (a.post) { rows = rows.concat(base.filter(function (r) { return a.post.fields.some(function (f) { return f.label === r[0] && f.value === r[1]; }); })); }
@@ -706,7 +713,6 @@
   /** The button and the lines below it. */
   function claudeCheck(item, mail, a, mySeq) {
     var status = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with Claude" });
-    function off() { var b = el("button", { type: "button", className: "plain open", textContent: "Disconnect" }); b.title = "Forget the address of the flow on this computer"; b.onclick = function () { remember(""); status.replaceChildren(); }; return b; }
     function tell(t) { status.replaceChildren(el("p", { className: "muted", textContent: t })); }
     async function run() {
       go.disabled = true; mail.claudeError = "";
@@ -722,16 +728,23 @@
     function connect() {
       var field = el("input", { type: "password", autocomplete: "off", placeholder: "https://\u2026api.powerplatform.com/\u2026", "aria-label": "Address of your flow" }), ok = el("button", { type: "button", textContent: "Connect" }), wrong = el("p", { className: "muted" });
       ok.onclick = function () { var address = flowAddress(field.value); if (address) { ready(remember(address)); } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
-      status.replaceChildren(el("p", { className: "muted", textContent: "Paste the address of your flow once. It is remembered on this computer only, until you click Disconnect." }), field, el("div", { className: "bar" }, ok), wrong); field.focus();
+      status.replaceChildren(el("p", { className: "muted", textContent: "Paste the address of your flow once. It is remembered on this computer only, until you remove it under Technical options." }), field, el("div", { className: "bar" }, ok), wrong); field.focus();
     }
-    function ready(kept) { status.replaceChildren(el("p", { className: "muted" }, "Connected. " + (kept === false ? "Outlook does not let the panel remember the address. " : "") + "Check with Claude sends the text of this email" + (mail.attachments.some(readable) ? " and its attachments" : "") + " to your flow. ", off())); }
+    function ready(kept) { status.replaceChildren(el("p", { className: "muted" }, "Connected. " + (kept === false ? "Outlook does not let the panel remember the address. " : "") + "Check with Claude sends the text of this email" + (mail.attachments.some(readable) ? " and its attachments" : "") + " to your flow.")); }
     go.onclick = function () { if (flow) { run(); } else { connect(); } };
     if (mail.claudeError) { status.append(el("div", { className: "notice", textContent: mail.claudeError })); }
     else if (mail.claude) {
-      var c = mail.claude, left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": Claude could not read it"; })).map(function (x) { return x.split(": ")[0]; });
-      status.append(el("p", { className: "muted" }, "Checked by Claude in " + c.time + " s. AI = from Claude, \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (c.cut.length ? "Only the first part sent: " + c.cut.join(", ") + ". " : ""), off()));
+      var c = mail.claude, left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": Claude could not read it"; })).map(function (x) { return x.split(": ")[0]; }), plainFiles = left.filter(routineFile).length; left = left.filter(function (n) { return !routineFile(n); });
+      status.append(el("p", { className: "muted" }, "Checked by Claude in " + c.time + " s. AI = from Claude, click it for the source. \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (plainFiles ? "Skipped: " + plainFiles + (plainFiles > 1 ? " files" : " file") + " with claims, description, drawings or cited patents. " : "") + (c.cut.length ? "Only the first part sent: " + c.cut.join(", ") + ". " : "")));
     } else if (flow) { ready(); }
-    return { button: go, status: status };
+    // Out of the way: settings that are hardly ever needed.
+    var tech = el("details", { className: "more tech" }, el("summary", { textContent: "Technical options" })), state = el("p", { className: "muted" }), forget = el("button", { type: "button", textContent: "Forget flow address" });
+    function known() { state.textContent = flow ? "Connected to your flow. The address is kept on this computer only." : "Not connected to a flow."; forget.hidden = !flow; }
+    forget.onclick = function () { remember(""); known(); if (!mail.claude) { status.replaceChildren(); } }; tech.ontoggle = known; known();
+    var both = el("input", { type: "checkbox", checked: wantsWindow() }), choice = el("label", { className: "muted", hidden: !canWindow() }, both, " Show sources in a separate window");
+    both.onchange = function () { try { if (both.checked) { localStorage.removeItem(WINDOW); } else { localStorage.setItem(WINDOW, "no"); } } catch (e) { both.checked = true; } if (!both.checked) { closeWindow(); } };
+    tech.append(state, forget, el("div", {}, choice), el("p", { className: "muted", textContent: "Version " + VERSION + ", read-only." }));
+    return { button: go, status: status, tech: tech };
   }
 
   /* ---------- Source view: the email text or the file, with the value marked ---------- */
@@ -739,16 +752,67 @@
   var viewer = null;
   function closeViewer() { if (viewer) { var v = viewer; viewer = null; document.removeEventListener("keydown", v.key); if (v.pdf) { v.pdf.close(); } v.box.remove(); if (v.back && v.back.isConnected) { v.back.focus(); } } }
   function openViewer(title) {
-    closeViewer(); var body = el("div", { className: "vbody", tabIndex: 0 }), bar = el("div", { className: "vbar" }), back = el("button", { type: "button", textContent: "Back" });
+    closeViewer(); var body = el("div", { className: "vbody", tabIndex: 0 }), bar = el("div", { className: "vbar" }), back = el("button", { type: "button", textContent: child ? "Close" : "Back" });
     var v = viewer = { back: document.activeElement, bar: bar, body: body, pdf: null, box: el("div", { className: "viewer", role: "dialog", "aria-label": title }, el("div", { className: "vhead" }, back, el("strong", { textContent: title, title: title })), bar, body) };
-    v.key = function (e) { if (e.key === "Escape") { closeViewer(); } }; document.addEventListener("keydown", v.key);
-    back.onclick = closeViewer; document.body.append(v.box); back.focus(); return v;
+    v.key = function (e) { if (e.key === "Escape") { leave(); } }; document.addEventListener("keydown", v.key);
+    function leave() { if (child) { Office.context.ui.messageParent("close"); } else { closeViewer(); } }
+    back.onclick = leave; document.body.append(v.box); back.focus(); return v;
   }
-  function showText(title, text, at, length) {
+  /* The second window. It shows the same view as the panel, but next to it. Outlook decides where it opens, the user can move it. */
+  var child = /[?&]source=1(?:&|$)/.test(location.search), win = null, WINDOW = "epc-mail-info-window";
+  function canWindow() { try { return !child && typeof Office.context.ui.displayDialogAsync === "function" && Office.context.requirements.isSetSupported("DialogApi", "1.2"); } catch (e) { return false; } }
+  function wantsWindow() { try { return canWindow() && localStorage.getItem(WINDOW) !== "no"; } catch (e) { return canWindow(); } }
+  function closeWindow() { if (win) { var w = win; win = null; clearTimeout(w.timer); try { if (w.dialog) { w.dialog.close(); } } catch (e) { /* Already closed. */ } } }
+  /** Sends a view to the second window and opens it when needed. here() shows it in the panel when the window does not work. */
+  function toWindow(view, here) {
+    if (!wantsWindow()) { return false; }
+    if (win) { win.view = view; win.here = here; if (win.ready) { sendView(win); } return true; }
+    var w = win = { view: view, here: here, dialog: null, ready: false, files: [] };
+    function fail() { if (win === w) { var show = w.here; closeWindow(); show(); } }
+    w.timer = setTimeout(fail, 12000);
+    try {
+      Office.context.ui.displayDialogAsync(new URL("mailinfo.html?source=1", document.baseURI).href, { height: 80, width: 45, displayInIframe: true }, function (r) {
+        if (r.status !== "succeeded") { fail(); return; } if (win !== w) { r.value.close(); return; } w.dialog = r.value;
+        w.dialog.addEventHandler("dialogMessageReceived", function (m) { if (win !== w) { return; } if (m.message === "ready") { clearTimeout(w.timer); w.ready = true; w.files = []; sendView(w); } else if (m.message === "close") { closeWindow(); } });
+        w.dialog.addEventHandler("dialogEventReceived", function () { if (win === w) { clearTimeout(w.timer); win = null; } });
+      });
+    } catch (e) { fail(); } return true;
+  }
+  function sendView(w) {
+    try {
+      var v = w.view, bytes = v.bytes, out = {}; Object.keys(v).forEach(function (k) { if (k !== "bytes") { out[k] = v[k]; } });
+      if (bytes) {
+        var id = w.files.indexOf(bytes);
+        if (id < 0) { id = w.files.push(bytes) - 1; var size = 240000, n = Math.ceil(bytes.length / size) || 1; for (var i = 0; i < n; i++) { var part = bytes.subarray(i * size, (i + 1) * size), t = ""; for (var j = 0; j < part.length; j += 8192) { t += String.fromCharCode.apply(null, part.subarray(j, j + 8192)); } w.dialog.messageChild(JSON.stringify({ kind: "part", id: id, i: i, n: n, data: btoa(t) })); } }
+        out.file = id;
+      }
+      w.dialog.messageChild(JSON.stringify(out));
+    } catch (e) { var show = w.here; closeWindow(); show(); }
+  }
+  /** Another email: nothing of the previous one stays in the second window. */
+  function clearWindow() { if (win) { win.view = { kind: "clear" }; win.here = function () {}; if (win.ready) { sendView(win); if (win) { win.files = []; } } } }
+  function startChild() {
+    var files = [], last = null;
+    function draw() {
+      if (!last) { return; } if (last.kind === "text") { textHere(last.title, last.text, last.at, last.length); return; }
+      var f = files[last.file]; if (last.kind === "pdf" && f && f.got === f.parts.length) {
+        var raw = f.parts.map(atob).join(""), bytes = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); } pdfHere(last.title, bytes, last.page, last.from, last.length); last = null;
+      }
+    }
+    function empty() { files = []; last = null; notice("No source selected", "Click a value or an AI mark in the panel to see its source here."); }
+    Office.context.ui.addHandlerAsync(Office.EventType.DialogParentMessageReceived, function (m) {
+      var d; try { d = JSON.parse(m.message); } catch (e) { return; }
+      if (d.kind === "part") { if (!files[d.id] || files[d.id].parts.length !== d.n) { files[d.id] = { parts: new Array(d.n), got: 0 }; } if (files[d.id].parts[d.i] === undefined) { files[d.id].got++; } files[d.id].parts[d.i] = d.data; draw(); }
+      else if (d.kind === "clear") { empty(); } else if (d.kind === "text" || d.kind === "pdf") { last = d; draw(); }
+    }, function () { Office.context.ui.messageParent("ready"); });
+  }
+  function showText(title, text, at, length) { function here() { textHere(title, text, at, length); } if (!toWindow({ kind: "text", title: title, text: text, at: at, length: length }, here)) { here(); } }
+  function showPdf(name, bytes, page, from, length) { function here() { pdfHere(name, bytes, page, from, length); } if (!toWindow({ kind: "pdf", title: name, bytes: bytes, page: page || 1, from: from || 0, length: length || 0 }, here)) { here(); } }
+  function textHere(title, text, at, length) {
     var v = openViewer(title), mark = el("mark", { textContent: text.slice(at, at + length) });
     v.bar.remove(); v.body.append(el("div", { className: "vtext" }, text.slice(0, at), length ? mark : null, text.slice(at + length))); if (length) { mark.scrollIntoView({ block: "center" }); }
   }
-  async function showPdf(name, bytes, page, from, length) {
+  async function pdfHere(name, bytes, page, from, length) {
     var v = openViewer(name), now = page || 1, scale = 0, turn = 0, label = el("span", { className: "muted" }), sheet = el("div", { className: "sheet" });
     function button(text, name, fn) { var b = el("button", { type: "button", textContent: text, "aria-label": name, title: name }); b.onclick = fn; v.bar.append(b); return b; }
     var prev = button("\u2039", "Previous page", function () { now--; draw(); }), next = button("\u203a", "Next page", function () { now++; draw(); }); v.bar.append(label);
@@ -846,8 +910,9 @@
     var first = null; text = text.slice(0, 4000);
     TOPICS.forEach(function (t) { var m = t[2] === PTO ? t[1].exec(text) : null; if (m && (!first || m.index < first.at)) { first = { at: m.index, name: t[0] }; } }); return first ? ", mentions " + first.name.toLowerCase() : "";
   }
+  function isInvoice(name) { var k = fileKind(name); return /(?:^|[ _-])nota(?:[ _.-]|$)/i.test(name) || (!!k && k.type === "Invoice"); }
   function attachmentRow(item, att, mail, mySeq) {
-    var k = fileKind(att.name), nota = /(?:^|[ _-])nota(?:[ _.-]|$)/i.test(att.name) || (k && k.type === "Invoice");
+    var k = fileKind(att.name), nota = isInvoice(att.name);
     var open = /\.pdf$/i.test(att.name) && att.type === "file" && supports("1.8") ? async function () {
       var had = mail.read.filter(function (t) { return t.id === att.id && t.bytes; })[0], b = this; if (had) { showFile(had); return; }
       b.disabled = true; try { var bytes = await content(item, att); if (mySeq === seq) { showPdf(att.name, bytes); } } catch (e) { if (mySeq === seq) { showText(att.name, "This file could not be opened: " + e.message, 0, 0); } } b.disabled = false;
@@ -874,9 +939,10 @@
     }
     var info = el("dl", { className: "meta" });
     function row(r) {
-      var e = r[7] || {}, tags = (e.tags || []).map(function (t) { var n = tag(t[0], t[1]); if (t[2]) { n.title = t[2]; } return n; }), dd = el("dd", { className: r[3] || "" }, e.old ? el("s", { className: "muted", textContent: e.old }) : null, e.old ? " " : null, r[1] ? valueNode(r[1], e.open || sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null);
-      if (e.list && e.list.length) { dd.append(el("ul", { className: "points" })); e.list.forEach(function (x) { dd.lastChild.append(el("li", { textContent: x })); }); }
-      if (r[1]) { dd.append.apply(dd, tags); } dd.append.apply(dd, [registerLinks(e.links || r[5]), r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null].filter(Boolean)); if (!r[1]) { (e.list && e.list.length ? dd.lastChild.lastChild : dd).append.apply(e.list && e.list.length ? dd.lastChild.lastChild : dd, tags); }
+      function mark(t) { var n = t[3] ? el("button", { type: "button", className: "tag " + t[1], textContent: t[0] }) : tag(t[0], t[1]); if (t[2]) { n.title = t[2]; } if (t[3]) { n.onclick = t[3]; } return n; }
+      var e = r[7] || {}, tags = (e.tags || []).map(mark), dd = el("dd", { className: r[3] || "" }, e.old ? el("s", { className: "muted", textContent: e.old }) : null, e.old ? " " : null, r[1] ? valueNode(r[1], e.open || sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null);
+      if (e.list && e.list.length) { var ul = el("ul", { className: "points" }); e.list.forEach(function (x) { var li = el("li", {}, x.text); li.append.apply(li, x.tags.map(mark)); ul.append(li); }); dd.append(ul); }
+      if (r[1]) { dd.append.apply(dd, tags); } dd.append.apply(dd, [registerLinks(e.links || r[5]), r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null].filter(Boolean)); if (!r[1]) { dd.append.apply(dd, tags); }
       (r[6] ? info : dl).append(el("dt", { textContent: r[0] }), dd);
     }
     rows.concat(done ? glanceRows(a).filter(function (r) { return r[6]; }) : []).forEach(row);
@@ -895,17 +961,21 @@
     section("Other deadline dates", soon.map(shown)); section("Check these", (done ? done.aside.map(function (x) { return el("li", {}, el("span", { className: "muted", textContent: x.field + ": " }), valueNode(x.value, x.open), tag("not supported", "bad"), x.reason ? el("span", { className: "context", textContent: x.reason }) : null); }) : []).concat(refs.concat(nums).filter(alarm).map(shown)));
     var dates = a.dates.filter(function (d) { return soon.indexOf(d) < 0 && !(a.overview.deadline && d === a.overview.deadline.found); }).slice(0, 25), calm = function (x) { return !x.warn; }, facts = a.facts.filter(left);
     refs = refs.filter(calm); nums = nums.filter(calm);
-    var count = refs.length + nums.length + dates.length + a.periods.length + facts.length + a.publications.length, more = el("details", { className: "more" }, el("summary", { textContent: "More from this email" + (count ? " (" + count + ")" : "") }), info);
+    var count = refs.length + nums.length + dates.length + a.periods.length + facts.length + a.publications.length + files.filter(function (f) { return !special(f); }).length, more = el("details", { className: "more" }, el("summary", { textContent: "More from this email" + (count ? " (" + count + ")" : "") }), info);
     section("Other references", refs.map(shown), more); section("Patent numbers", nums.map(shown), more); section("Dates", dates.map(shown), more); section("Periods, not calculated", a.periods.map(shown), more); section("Case data", facts.map(shown), more);
     var pubs = a.publications.filter(function (x) { var n = Numbers.find(x.value)[0], k = n && n.std.replace(/ ?[ABC]\d?$/, ""); return !k || !a.numbers.some(function (y) { return (y.key || y.value).toUpperCase().replace(/\s/g, "").replace(/[ABC]\d?$/, "") === k.toUpperCase().replace(/\s/g, ""); }); });
     if (done) { section("Requests, literally", asked, more); }
     section("Publications in files", pubs.map(function (x) { var li = shown(x); var n = Numbers.find(x.value)[0], e = n && n.links.filter(function (l) { return l.id === "esp"; })[0]; li.insertBefore(el("a", { href: e ? e.url : "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }), more);
-    section("Attachments", files.map(function (f) { return attachmentRow(item, f, mail, mySeq); }));
-    app.append(more, el("div", { className: "bar" }, prompt), el("p", { className: "muted", textContent: (done ? "" : "Found with fixed rules, without AI. ") + "Click a value to see its source. Version " + VERSION + ", read-only." }));
+    // Outlook lists the attachments itself. In view: what it does not show, so the contents of a ZIP, a possible invoice and files that could not be read.
+    function special(f) { var got = mail.read.filter(function (t) { return t.id === f.id; }); return isInvoice(f.name) || (/\.zip$/i.test(f.name) && got.length > 0) || got.some(function (t) { return t.error && !/skipped$/.test(t.error); }); }
+    function fileRow(f) { return attachmentRow(item, f, mail, mySeq); }
+    var other = files.filter(function (f) { return !special(f); });
+    section("Attachments to note", files.filter(special).map(fileRow)); section("Attachments", other.map(fileRow), more);
+    app.append(more, el("div", { className: "bar" }, prompt), el("p", { className: "muted", textContent: (done ? "" : "Found with fixed rules, without AI. ") + "Click a value to see its source." }), check.tech);
   }
 
   async function update() {
-    var mySeq = ++seq, item = null;
+    var mySeq = ++seq, item = null; clearWindow();
     try { item = Office.context.mailbox.item; } catch (e) { item = null; }
     if (!item) { notice("No email selected", "Select one email to see its details."); return; }
     if (item.itemType !== "message" || typeof item.subject !== "string") { notice("Not an email", "This panel only works with emails, not with drafts or appointments."); return; }
@@ -915,7 +985,7 @@
   }
 
   async function begin(info) {
-    if (live) { return; }
+    if (live) { return; } if (child && info && info.host) { live = true; startChild(); return; }
     if (!info || info.host !== "Outlook" || !Office.context.mailbox) { notice("Open this from Outlook", "This page only works as an add-in inside Outlook."); return; }
     live = true;
     try { Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, update, function () { /* Without this event the panel still works for the email it was opened on. */ }); } catch (e) { /* Same. */ }
