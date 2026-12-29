@@ -15,7 +15,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.9.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.9.2", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
@@ -713,13 +713,22 @@
   /** The button and the lines below it. */
   function claudeCheck(item, mail, a, mySeq) {
     var status = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with Claude" });
-    function tell(t) { status.replaceChildren(el("p", { className: "muted", textContent: t })); }
+    /** A moving bar with the seconds. No percentage, because Claude does not report how far it is. */
+    var busy = null;
+    function tell(t) {
+      if (!busy || !busy.box.isConnected) {
+        var since = Date.now(), b = busy = { text: el("span"), time: el("span") }, bar = el("div", { className: "loading" }, el("div")); bar.setAttribute("role", "progressbar"); bar.setAttribute("aria-label", "Checking"); b.time.setAttribute("aria-hidden", "true");
+        b.box = el("div", {}, bar, el("p", { className: "muted" }, b.text, b.time)); status.replaceChildren(b.box);
+        var clock = setInterval(function () { if (!b.box.isConnected) { clearInterval(clock); return; } b.time.textContent = " " + Math.round((Date.now() - since) / 1000) + " s"; }, 1000);
+      }
+      busy.text.textContent = t;
+    }
     async function run() {
       go.disabled = true; mail.claudeError = "";
       try {
         // The same reading rules as the button "Read attachments": claims, descriptions, drawings and cited patents stay out.
         if (!mail.read.length && mail.attachments.some(readable) && supports("1.8")) { var got = await readAttachments(item, mail, tell, function () { return mySeq === seq; }); if (mySeq !== seq) { return; } mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); a = analyse(mail); }
-        var list = claims(a), msg = buildContent(mail, a, list); tell("Claude is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". This usually takes less than a minute, at most two.");
+        var list = claims(a), msg = buildContent(mail, a, list); tell("Claude is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". Usually less than a minute.");
         var from = Date.now(), answer = await askClaude(msg.content); if (mySeq !== seq) { return; }
         mail.claude = { answer: answer, list: list, left: msg.left, cut: msg.cut, part: msg.cut.concat(mail.read.map(function (f) { return f.name; }).filter(function (n) { return msg.sent.indexOf(n) < 0; })), sent: msg.sent, time: Math.round((Date.now() - from) / 1000) };
       } catch (e) { if (mySeq !== seq) { return; } mail.claudeError = String(e.message || e); }
@@ -743,7 +752,7 @@
     forget.onclick = function () { remember(""); known(); if (!mail.claude) { status.replaceChildren(); } }; tech.ontoggle = known; known();
     var both = el("input", { type: "checkbox", checked: wantsWindow() }), choice = el("label", { className: "muted", hidden: !canWindow() }, both, " Show sources in a separate window");
     both.onchange = function () { try { if (both.checked) { localStorage.removeItem(WINDOW); } else { localStorage.setItem(WINDOW, "no"); } } catch (e) { both.checked = true; } if (!both.checked) { closeWindow(); } };
-    tech.append(state, forget, el("div", {}, choice), el("p", { className: "muted", textContent: "Version " + VERSION + ", read-only." }));
+    tech.append(state, forget, el("div", {}, choice), el("p", { className: "muted", textContent: "Read-only: this panel cannot change, move or send email." }));
     return { button: go, status: status, tech: tech };
   }
 
@@ -992,6 +1001,7 @@
     update();
   }
   function start() {
+    app.before(el("div", { className: "version", textContent: VERSION, title: "Version of EP&C Mail Info" })); // Always in view, also when something goes wrong.
     if (!window.Office || typeof Office.onReady !== "function") { notice("Outlook connection not loaded", "The Microsoft file that this panel needs could not be loaded. Check the internet connection and open the panel again."); return; }
     app.replaceChildren(el("p", { className: "muted", role: "status", textContent: "Connecting to Outlook" }));
     setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there."); } }, START_LIMIT);
