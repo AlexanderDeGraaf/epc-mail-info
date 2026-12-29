@@ -1,6 +1,6 @@
 # EP&C Mail Info
 
-Read-only Outlook add-in. Shows references, dates, requests and attachments of the selected email with fixed rules, without AI. Optional: after a click, "Check with Claude" sends the text of the email and its attachments to a Power Automate flow that the user connects.
+Read-only Outlook add-in. Shows references, dates, requests and attachments of the selected email with fixed rules, without AI. Optional: after a click, "Check with Claude" sends the text of the email and its attachments to a Power Automate flow that the user connects. The address of that flow is kept in the browser storage of the user and is never in this repository.
 
 - `mailinfo.html`, `mailinfo.css`, `mailinfo.js`: the panel
 - `pdf/`: the PDF reader (pdf.js) with its licences
