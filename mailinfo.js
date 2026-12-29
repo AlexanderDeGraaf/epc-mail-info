@@ -1,0 +1,645 @@
+/*
+ * EP&C Mail Info. Shows what can be read from the selected email with fixed rules, without AI.
+ *  - Read-only: calls no Outlook function that changes, moves, sends or deletes anything.
+ *  - No Power Automate and no other server. The only file fetched later is the PDF reader (pdf.js), from this same website.
+ *  - Attachments are read or opened only after a click, inside this panel. Their contents are not sent anywhere.
+ *  - A found value opens its source in this panel. Outlook does not let an add-in with read permission mark the message itself.
+ *  - Copilot is not contacted. The panel only offers a question to copy, and checks an answer that the user pastes.
+ *  - Nothing is stored. Everything disappears when another email is selected.
+ *  - References, numbers and dates are found with fixed patterns. They are candidates, not conclusions. Deadlines are never calculated.
+ */
+(function () {
+  "use strict";
+  var VERSION = "1.3.3", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var app = document.getElementById("app"), seq = 0, live = false;
+
+  /* ---------- Finding things in text (no Outlook needed) ---------- */
+
+  var MONTHS = {};
+  ["jan january januari januar", "feb february februari februar", "mar march maart märz mrt", "apr april", "may mei mai", "jun june juni", "jul july juli", "aug august augustus",
+    "sep sept september", "oct october oktober okt", "nov november", "dec december dezember dez"].forEach(function (names, i) { names.split(" ").forEach(function (n) { MONTHS[n] = i + 1; }); });
+  var MONTH = Object.keys(MONTHS).sort(function (a, b) { return b.length - a.length; }).join("|");
+  var SIGNAL = /\b(deadline|due(?! to\b)|no later than|at the latest|time limit|respond by|response by|reply by|instructions? by|expir\w*|final date|termijn|uiterlijk|uiterste (?:datum|dag)|vervaldatum|verval\w*|frist|spätestens)\b/i;
+  var QUOTE = /^\s*(?:>|-{2,}\s*(?:original message|oorspronkelijk bericht|forwarded message|ursprüngliche nachricht)|(?:from|van|von|de)\s*:\s*\S.*\n(?:.*\n)?\s*[^\s:][^\n:]{0,20}\s*:|on .{6,120} wrote:|op .{6,120} schreef)/im;
+  var HEADER_LINE = /^\s*(?:sent|date|verzonden|datum|gesendet|received|ontvangen)\s*:/i;
+
+  // Outlook's own plain text can lose line breaks. The formatted text keeps them, so it is converted here. Nothing in it is run or loaded.
+  function htmlToText(html) {
+    var doc = new DOMParser().parseFromString(html, "text/html"), out = "";
+    (function walk(n) {
+      if (n.nodeType === 3) { out += n.nodeValue.replace(/[ \t\r\n]+/g, " "); return; }
+      if (n.nodeType !== 1 || /^(?:script|style|head|title|template)$/i.test(n.tagName) || /display\s*:\s*none/i.test(n.getAttribute("style") || "")) { return; }
+      var t = n.tagName.toLowerCase(), block = /^(?:p|div|tr|li|ul|ol|table|blockquote|h[1-6]|hr|pre|section|article)$/.test(t);
+      if (t === "br") { out += "\n"; return; }
+      if (block && out && !/\n$/.test(out)) { out += "\n"; }
+      Array.prototype.forEach.call(n.childNodes, walk);
+      if (t === "p") { out += "\n\n"; } else if (block && !/\n$/.test(out)) { out += "\n"; } else if (t === "td" || t === "th") { out += " "; }
+    })(doc.body);
+    return out.replace(/\u00a0/g, " ").replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  var BANNER = /(?:graag )?(?:niet op links (?:te )?klikken|klik niet op links)[^.\n]*\.?|(?:do not|don.t) click (?:on )?(?:any )?links[^.\n]*\.?|this (?:e-?mail|message) originated from outside[^.\n]*\.?/gi;
+  /** Puts the header lines of earlier emails back on their own line where they were joined, and drops the security banner. */
+  function tidyBody(body) {
+    return body.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").slice(0, MAX_TEXT).replace(BANNER, "")
+      .replace(/(From|Van|Von): ?([^\n]{3,160}?)\s*(Sent|Verzonden|Gesendet|Date|Datum): ?/g, "\n$1: $2\n$3: ")
+      .replace(/^((?:Sent|Verzonden|Gesendet|Date|Datum): [^\n]{0,60}?)(To|Aan|An): ?/gm, "$1\n$2: ")
+      .replace(/^((?:To|Aan|An): [^\n]{0,600}?)(Cc|CC): ?/gm, "$1\n$2: ").replace(/^((?:To|Aan|An|Cc|CC): [^\n]{0,600}?)(Subject|Onderwerp|Betreff): ?/gm, "$1\n$2: ");
+  }
+
+  function splitQuoted(body) {
+    var m = QUOTE.exec(body);
+    return m ? { own: body.slice(0, m.index), earlier: body.slice(m.index) } : { own: body, earlier: "" };
+  }
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function validDate(d, m, y) { var t = new Date(Date.UTC(y, m - 1, d)); return y >= 1900 && y <= 2099 && t.getUTCMonth() === m - 1 && t.getUTCDate() === d; }
+  function show(d, m, y) { return pad(d) + "-" + pad(m) + "-" + y; }
+
+  /** Adds a match once. The first place wins, in the order subject, message, attachment name, file, earlier email. */
+  function collect(sources, find) {
+    var seen = {}, out = [];
+    sources.forEach(function (s) {
+      find(s.text).forEach(function (x) {
+        var k = x.key || x.value.toUpperCase().replace(/[\s,]/g, ""), old = seen[k];
+        x.where = s.where + (s.file && s.text.indexOf("\f") >= 0 ? ", p. " + s.text.slice(0, x.at).split("\f").length : ""); x.file = !!s.file; x.earlier = !!s.earlier; x.src = s;
+        if (!old) { seen[k] = x; out.push(x); }
+        // The same date can return next to a deadline word. That place is the useful one.
+        else if (x.near && !old.near && (!x.earlier || old.earlier)) { ["near", "where", "file", "earlier", "context", "note", "src", "at", "raw"].forEach(function (f) { old[f] = x[f]; }); }
+      });
+    });
+    return out;
+  }
+  function all(re, text, fn) { var m, out = []; re.lastIndex = 0; while ((m = re.exec(text))) { var r = fn(m); if (r) {
+    // The exact piece of text to mark in the source: the value itself, or the whole match when the value was tidied up.
+    var i = m[0].lastIndexOf(r.value); r.raw = i >= 0 ? r.value : m[0].trim(); r.at = m.index + (i >= 0 ? i : m[0].search(/\S/)); out.push(r);
+  } if (!m[0]) { re.lastIndex++; } } return out; }
+
+  /** Cuts at whole words, so that a date or number is never shown half. */
+  function snippet(text, from, to, a, b) {
+    while (from > a && /\S/.test(text[from - 1])) { from--; }
+    while (to < b && /\S/.test(text[to])) { to++; }
+    return (from > a ? "\u2026 " : "") + text.slice(from, to).replace(/\s+/g, " ").trim() + (to < b ? " \u2026" : "");
+  }
+  function around(text, m) {
+    var a = text.lastIndexOf("\n", m.index) + 1, b = text.indexOf("\n", m.index); if (b < 0) { b = text.length; }
+    return snippet(text, Math.max(a, m.index - 60), Math.min(b, m.index + m[0].length + 60), a, b);
+  }
+  // P00001US00, T00001NL00, XX00001WW00, XXX00001BX00, P00001FREP (validation) and the short form P00001.
+  var OWN = "(?:[A-Z]{1,3}\\d{5}(?:[A-Z]{2}\\d{2}|[A-Z]{2}(?:EP|EU|IM)(?:\\d{2})?)|P-?\\d{5,6})";
+  var RELATED = /\b(divisional of|division of|parent (?:case|application|matter)|related (?:case|matter)|family member|same family as|see also|cf\.|previously filed as|priority from|priority application|earlier (?:case|matter)|afsplitsing van|moederaanvrage|gerelateerde zaak|zie ook)\b[^\n]{0,60}$/i;
+  function findOwnRefs(text) {
+    return all(new RegExp("\\b" + OWN + "\\b", "g"), text, function (m) { var r = RELATED.exec(text.slice(text.lastIndexOf("\n", m.index) + 1, m.index)); return { value: m[0], label: r ? "after \u201c" + r[1].toLowerCase() + "\u201d" : "", context: around(text, m) }; });
+  }
+  // Fixed words that hint at the kind of email. They are mentions, not a classification.
+  // Third value: the document category of a file with such a name. Empty when the name does not decide it.
+  var PTO = "PTO correspondence";
+  var TOPICS = [["Final office action", /\bfinal (?:office ?action|rejection)\b/i, PTO], ["Office action", /\b(?:office ?action|examination report|communication (?:pursuant to|under) article 94 ?\(3\)|pr(?:\u00fc|ue)fungsbescheid)(?!\w)/i, PTO], ["Summons to oral proceedings", /\bsummons to (?:attend )?oral proceedings\b/i, PTO],
+    ["Search report", /\bsearch ?report\b|\brecherchenbericht\b|\bonderzoeksrapport\b|\bISR\b/i, PTO], ["Written opinion", /\bwritten ?opinion\b|\bschriftelijke opinie\b/i, PTO], ["Preliminary report on patentability", /\bpreliminary report on patentability\b|\bIPRP\b|\bIPER\b/i, PTO],
+    ["Rule 161/162", /\brules? ?161\b/i, PTO], ["Rule 71(3)", /\brule 71 ?\(3\)|\bintention to grant\b/i, PTO], ["Allowance or grant", /\bnotice of allowance\b|\bdecision to grant\b|\bissue notification\b|\bcertificate of grant\b|\bverleningsbesluit\w*/i, PTO],
+    ["Filing receipt", /\bfiling ?receipt\b|\backnowledge?ment of receipt\b|\bontvangstbevestiging\b/i, PTO], ["Formal deficiency", /\binvitation to (?:correct|remedy)\b|\bnotice to file (?:corrected|missing)\b|\bdeficienc(?:y|ies)\b/i, PTO], ["Publication notice", /\bnotice of publication\b|\bpublication notice\b/i, PTO], ["Loss of rights", /\bloss of rights\b/i, PTO],
+    ["Annuity or renewal", /\bannuit(?:y|ies)\b|\brenewal fees?\b|\bmaintenance fees?\b|\bjaartaks\w*|\binstandhoudingstaks\w*/i, "Annuity correspondence"], ["Invoice", /\binvoice\b|\bdebit ?note\b|\bfactuur\b|\brechnung\b/i, "General"], ["Cost estimate", /\bcost estimate\b|\bquotation\b|\bofferte\b/i, "General"],
+    ["Power of attorney", /\bpower ?of ?attorney\b|\bPOA\b|\bvolmacht\b|\bvollmacht\b/i, "Forms"], ["Assignment", /\bdeed of assignment\b|\bassignment\b|\boverdracht\b/i, "Forms"], ["Declaration", /\bdeclaration\b/i, "Forms"], ["Application text", /\b(?:amended |clean |marked[- ]?up )?claims\b|\bspecification\b|\bdescription\b|\bconclusies\b|\bdruckexemplar\b/i, "Text"], ["Drawings", /\b(?:formal |informal )?drawings\b|\bfigures\b|\btekeningen\b/i, "Drawings"],
+    ["Extension of time", /\bextension of (?:time|term)\b/i, ""], ["National or regional phase", /\b(?:national|regional)(?: \w+)? phase\b/i, ""], ["Reminder", /\breminder\b|\bherinnering\b/i, ""]];
+  var PUBFILE = /^(?:D\d{1,2} )?(?:US|EP|WO|CN|JP|KR|DE|GB|FR) ?\d[\d ]{5,14}(?: ?[A-Z]\d?)?$/i; // The whole name, so not a letter that only starts with a patent number.
+  function tidyName(n) { return n.replace(/\.[a-z0-9]{2,4}$/i, "").replace(/[_\-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2"); }
+  function fileKind(name) {
+    var n = tidyName(name), hit = null, letter = /\b(L\d{3})\b/.exec(n);
+    if (letter && new RegExp("\\b" + OWN + "\\b").test(n)) { return { type: "OCNL letter " + letter[1], category: PTO }; }
+    TOPICS.forEach(function (t) { if (!hit && t[2] && t[1].test(n)) { hit = { type: t[0], category: t[2] }; } });
+    return hit || (PUBFILE.test(n) ? { type: "Published document", category: "Literature" } : null);
+  }
+  function findTopics(text) { return TOPICS.map(function (t) { var m = t[1].exec(text); return m ? { value: t[0], context: around(text, m) } : null; }).filter(Boolean).filter(function (t, i, l) { return !(t.value === "Office action" && l.some(function (x) { return x.value === "Final office action"; })) && t.value !== "Application text" && t.value !== "Drawings" && t.value !== "Declaration"; })
+    .concat(/\bOCNL\b/.test(text) ? all(/\bL\d{3}\b/g, text, function (m) { return { value: "OCNL letter " + m[0], context: around(text, m) }; }) : []); }
+  function findOtherRefs(text) {
+    return all(/\b((?:our|your|client|agent|attorney|onze|uw|ihr|unser)\s+(?:ref(?:erence|erentie)?|docket|file|zeichen|kenmerk)(?:\s*(?:no|nr|number))?(?=\W)|(?:ref(?:erence|erentie)?|docket|kenmerk|zeichen)(?:\s*(?:no|nr|number))?(?=\.?\s*:))\.?\s*:?[ \t]*([^\s:;,][^\n\r;,|]{1,45}?)(?=\s+[-\u2013]\s|\s+(?:and|for|please|we|en|voor|und)\s|\s{2,}|\s*[\n\r;,|]|\s*$)/gi, text, function (m) {
+      var v = m[2].trim().replace(/\s+\(.*$/, "").replace(/[.\])]+$/, "");
+      // Without a colon, only a short value counts. This keeps out ordinary sentences such as "your file 3 pages are missing".
+      if (!/:\s*$/.test(m[0].slice(0, m[0].lastIndexOf(m[2]))) && v.split(/\s+/).length > 2) { return null; }
+      return /\d/.test(v) && !new RegExp("^" + OWN + "(?!\\d)").test(v) ? { value: v, label: m[1].replace(/\s+/g, " "), context: around(text, m) } : null;
+    });
+  }
+  function findNumbers(text) {
+    var defs = [["PCT application", /\bPCT\/[A-Z]{2}\s?\d{2,4}\/\d{5,6}\b/g], ["WO publication", /\bWO\s?(?:\d{2,4}[\/ ]\d{5,6}|(?:19|20)\d{8})(?:\s?A\d)?\b/g], ["EP application", /\b(?:EPA?\s?)?\d{2}\s?\d{3}\s?\d{3}\.\d\b/g], ["National application", /\b[A-Z]{2}\/[a-zA-Z]\/\d{4}\/\d{6}\b|\b[A-Z]{2}\d{4}-\d{6}\b/g],
+      ["EP publication", /\bEP\s?\d(?:\s?\d{3}){2}(?:\s?[AB]\d)?\b(?!\.\d)/g], ["US application", /\b\d{2}\/\d{3},?\d{3}\b/g], ["US publication", /\bUS[ -]?20\d{2}[\/ -]?\d{7}(?:\s?A\d)?\b/g], ["US patent", /\bUS[ -]?(?:\d{1,2},\d{3},\d{3}|\d{7,8})(?:\s?[ABE]\d?)?\b/g]];
+    return defs.reduce(function (acc, d) { return acc.concat(all(d[1], text, function (m) { return { value: m[0].replace(/\s+/g, " "), key: m[0].toUpperCase().replace(/[\s,]/g, "").replace(/^EPA?(?=\d{8}\.)/, ""), label: d[0], context: around(text, m) }; })); }, []);
+  }
+  function findDates(text) {
+    var out = [];
+    function add(m, value, note, key, onlyNear) {
+      var a = text.lastIndexOf("\n", m.index) + 1, b = text.indexOf("\n", m.index + 1); if (b < 0) { b = text.length; }
+      if (HEADER_LINE.test(text.slice(a, b))) { return; }
+      var from = m.index + (m[1] ? Math.max(0, m[0].indexOf(m[1])) : 0), before = text.slice(Math.max(a, from - 200), from).split(/[.!?]\s/).pop(), after = text.slice(m.index + m[0].length, Math.min(b, m.index + m[0].length + 35)).split(/[.!?](?:\s|$)/)[0], near = null;
+      // Only words in the same sentence count. In "the action dated X is due Y" the date X is not the deadline.
+      if (!/\b(?:dated|mailed|issued|received|filed|sent|gedateerd|verzonden|ontvangen|ingediend|vom|d\.d\.)\s*(?:on|op|of|am)?\s*$/i.test(before)) { near = SIGNAL.exec(before.slice(-60)) || (/\b(?:of|van)\s*$/i.test(before) ? null : SIGNAL.exec(after)); }
+      near = near ? near[1].toLowerCase() : "";
+      if (!near && /\b(?:by|before|until|bis|v\u00f3\u00f3r|voor)\s*(?:the\s*)?$/i.test(before) && /\b(?:please|kindly|must|should|has to|have to|needs? to|graag|gelieve|moet|bitte|aub|svp|kun je|kunt u)\b/i.test(before)) { near = "please \u2026 by"; }
+      // A date that the sender promises for its own work is not a deadline for us.
+      if (near && /\b(?:we|wij|wir)\s+(?:will|shall|expect|aim|intend|plan|zullen|verwachten|werden)\b/i.test(before)) { near = ""; note = note || "The sender\u2019s own plan"; }
+      if (near || !onlyNear) { out.push({ value: value, key: key || value, note: note, near: near, context: snippet(text, Math.max(a, m.index - 70), Math.min(b, m.index + m[0].length + 50), a, b), raw: m[0].replace(/^[^\w]/, ""), at: m.index + (/^[^\w]/.test(m[0]) ? 1 : 0) }); }
+    }
+    // Without a year or with two digits only next to a deadline word, because other numbers look the same.
+    function noYear(m, d, word) { var mo = MONTHS[word.toLowerCase()]; if (word !== "may" && validDate(d, mo, 2028)) { add(m, d + " " + word, "Year not stated", "~" + d + "-" + mo, true); } }
+    all(new RegExp("\\b(\\d{1,2})(?:st|nd|rd|th|\\.)?\\s+(?:of\\s+)?(" + MONTH + ")\\b(?!\\.?,?\\s*\\d{4})", "gi"), text, function (m) { noYear(m, +m[1], m[2]); });
+    all(new RegExp("\\b(" + MONTH + ")\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!,?\\s*\\d{4})", "gi"), text, function (m) { noYear(m, +m[2], m[1]); });
+    all(/(?:^|[^\d\/.-])((\d{1,2})([-\/.])(\d{1,2})\3(\d{2}))(?![\d\/-]|\.\d)/g, text, function (m) {
+      var x = +m[2], y = +m[4], yr = 2000 + +m[5], dm = validDate(x, y, yr), md = validDate(y, x, yr);
+      if (dm && md && x !== y) { add(m, m[1], "Unclear: " + show(x, y, yr) + " or " + show(y, x, yr), "?" + m[1], true); } else if (dm || md) { add(m, dm ? show(x, y, yr) : show(y, x, yr), "Written as " + m[1], null, true); }
+    });
+    all(new RegExp("\\b(\\d{1,2})(?:st|nd|rd|th|\\.)?\\s+(?:of\\s+)?(" + MONTH + ")\\.?,?\\s+(\\d{4})\\b", "gi"), text, function (m) { var mo = MONTHS[m[2].toLowerCase()]; if (validDate(+m[1], mo, +m[3])) { add(m, show(+m[1], mo, +m[3])); } });
+    all(new RegExp("\\b(" + MONTH + ")\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})\\b", "gi"), text, function (m) { var mo = MONTHS[m[1].toLowerCase()]; if (validDate(+m[2], mo, +m[3])) { add(m, show(+m[2], mo, +m[3])); } });
+    all(/(?:^|[^\d\/.-])((\d{4})-(\d{2})-(\d{2}))(?![\d\/-])/g, text, function (m) { if (validDate(+m[4], +m[3], +m[2])) { add(m, show(+m[4], +m[3], +m[2])); } });
+    all(/(?:^|[^\d\/.-])((\d{1,2})([-\/.])(\d{1,2})\3(\d{4}))(?![\d\/-])/g, text, function (m) {
+      var x = +m[2], y = +m[4], yr = +m[5], dm = validDate(x, y, yr), md = validDate(y, x, yr);
+      if (dm && md && x !== y) { add(m, m[1], "Unclear: " + show(x, y, yr) + " or " + show(y, x, yr), "?" + m[1]); }
+      else if (dm) { add(m, show(x, y, yr)); }
+      else if (md) { add(m, show(y, x, yr), "Written as month first: " + m[1]); }
+    });
+    return out.sort(function (p, q) { return p.at - q.at; });
+  }
+
+  /* ---------- Fixed rules for the overview, after the EP&C work type tables ---------- */
+
+  var SIGNOFF = /(?:^|[.!?])\s*(?:(?:kind|best|warm|with kind|with best)?\s*regards(?=\s*(?:[,.!-]|\n|$))|(?:kind|best|warm) regards|yours (?:sincerely|faithfully|truly)|sincerely|met vriendelijke groet\w*|vriendelijke groet\w*|mit freundlichen gr\S*|best wishes|met groet|groet(?:en|jes)?(?=\s*(?:[,.!]|\n|$))|alvast (?:hartelijk )?(?:bedankt|dank)(?=\s*(?:[,.!]|\n|$))|mvg)\b/im;
+  // "For information" as the first words of an email, after an optional greeting.
+  var FYI = /^\s*(?:(?:hi|hello|hoi|hallo|dag|beste|dear|goedemorgen|goedemiddag)\b[^\n]{0,40}\n\s*)?(ter info(?:rmatie)?|ter kennisgeving|t\.?k\.?n\.?|f\.?y\.?i\.?|for (?:your )?info(?:rmation)?(?: only)?|zur (?:info(?:rmation)?|kenntnis(?:nahme)?))(?![a-z])/i;
+  /** The text above a signature, also when there is no closing line such as "Kind regards". A sentence that mentions an address or phone number is no signature. */
+  function message(text) {
+    var lines = core(text).split("\n"), i, k;
+    for (i = 0; i < lines.length; i++) {
+      var rest = lines[i].replace(/[\w.+-]+@[\w.-]+\.\w+|(?:https?:\/\/|www\.)\S+|(?:\+|\b0)\d[\d ()-]{7,}/g, " ");
+      if (!(rest !== lines[i] && (rest.match(/[a-z]{2,}/gi) || []).length <= 3) && !/^\s*(?:disclaimer\s*$|p\.?o\.? box\b)/i.test(lines[i])) { continue; }
+      for (k = Math.max(0, i - 8); k < i; k++) { if (/^\s*[A-Z\u00c0-\u00de][A-Z\u00c0-\u00de'.-]+(?: [A-Z\u00c0-\u00de'.-]+){1,4}\s*$/.test(lines[k])) { break; } }
+      return lines.slice(0, k).join("\n");
+    }
+    return lines.join("\n");
+  }
+  // Sentences that never ask for work, and polite openings that can be followed by a real request.
+  var NO_ASK = /do not hesitate|don.t hesitate|(?:any|further) questions?|feel free|intended recipient|notify the sender|delete (?:this|the) (?:e-?mail|message)|before printing|contact (?:us|me) (?:if|should)|please accept|aarzel niet|\bals (?:er|je|u|jullie)\b.{0,60}\b(?:onduidelijk|vragen|vraag)\b|unsubscribe|as you requested|zoals (?:u|je) vroeg|\b(?:ik|wij|we)\b(?! vernemen| ontvangen| horen)[^.]{0,30}\bgraag\b/i;
+  var OPENING = /\b(?:please|kindly)\s+(?:see|refer to|find)\b(?! out)/gi;
+  var ASK = /\b(?:please|kindly|could you|can you|would you|(?:let|send|provide|give) (?:us|me) (?:know|have|your|with|the|a)|instruct you|(?:you are|u wordt) (?:kindly )?(?:requested|asked|verzocht)|we (?:kindly )?(?:request|ask) (?:that )?you|verzoeken? (?:ik|wij|we|u|je)|advise us|inform us|await(?:ing)? your|we need your|we require your|your instructions (?:are|by)|graag|aub|svp|gelieve|laat (?:het )?(?:ons|mij|me) weten|(?:kun|kunt|wil|wilt) (?:je|jij|u|jullie)|in afwachting van uw|houd ons op de hoogte|bitte|teilen sie uns|wir erwarten ihre)\b/i;
+  var STATED = /\b(?:please|kindly) (?:be (?:advised|informed)|note)\b/i; // Tells something, asks nothing.
+  var NO_ACTION = /\bno (?:further )?action (?:is )?(?:required|needed)\b|\bfor (?:your )?information(?: only)?\b|\bautomated notice\b|\bgeen actie (?:is )?(?:vereist|nodig)\b|\bter (?:info|informatie|kennisgeving)\b|\bfyi\b|\bnur zur information\b|\bkeine (?:weitere )?ma(?:\u00df|ss)nahme/i;
+  var DECIDE = /instructions?\b|instructies|\bproceed\b|\badvise\b|\bwhether\b|\bdecision\b|\bapprov\w+|\?\s*$/i;
+  var REPORTED = /\b(?:has|have) (?:now |already )?been (?:duly |successfully |timely )?(?:filed|submitted|lodged|paid|recorded|entered)\b|\bwe (?:have |confirm (?:that )?we have )?(?:duly |today |successfully )?(?:filed|submitted|lodged)\b|\bfiling report\b|\b(?:is|zijn|hebben|hebben wij|heb ik)\b[^.\n]{0,60}\bingediend\b|\beingereicht\b/i;
+  var RECEIPT = /\b(?:we|i) (?:hereby )?(?:acknowledge|confirm)(?: with thanks)? (?:the )?(?:safe )?receipt\b|\b(?:wij|ik) bevestig(?:en)? (?:hierbij )?(?:de )?(?:goede )?ontvangst\b|\bhierbij bevestig\w* (?:wij|ik)\b|\bsafely received\b/i;
+  var OFFICES = ["epo.org", "wipo.int", "uspto.gov", "rvo.nl", "boip.int", "jpo.go.jp", "kipo.go.kr", "cnipa.gov.cn", "dpma.de", "euipo.europa.eu"];
+  var FIRM = /\b(?:LLP|law firm|law office|attorneys at law|patent attorneys|patent and trademark attorneys|IP firm|rechtsanw\S+|patentanw\S+|advogados|abogados|octrooigemachtigden)\b/i;
+  var ACTS = [["filing", /\b(?:file|filing|refile|submit|lodge|indien\w*|einreich\w*)\b/i], ["validation", /\bvalidate\b|\bvalideer\w*|\bvalideren\b|\bvalidier\w*|\bvalidations? (?:in|of the (?:european )?patent|deadline|instructions?)\b|\b(?:national|patent) validations?\b/i], ["payment or status", /\b(?:pay|payment|fees?|annuity|renewal|betaal\w*|betalen|abandon\w*|withdraw\w*|lapse|intrekk\w*)\b/i], ["your instructions", /\b(?:your|further) instructions?\b|\binstruct us\b|\b(?:uw|je|jullie) instructies\b|\bhow (?:to|should we|you (?:wish|want|would like)(?: us)? to) proceed\b|\badvise (?:us|how|whether)\b/i], ["confirmation of receipt", /\b(?:confirm|acknowledge|bevestig\w*)\b[^.\n]{0,30}\b(?:receipt|ontvangst)\b/i]];
+
+  function domain(address) { return String(address || "").toLowerCase().split("@")[1] || ""; }
+  function under(d, list) { return list.some(function (x) { return d === x || d.slice(-x.length - 1) === "." + x; }); }
+  function core(text) { var m = SIGNOFF.exec(text); return m && m.index > 0 ? text.slice(0, m.index + (/^[.!?]/.test(m[0]) ? 1 : 0)) : text; }
+  function findAsks(text) {
+    // Line breaks inside a paragraph are layout, an empty line ends a sentence.
+    return message(text).split(/\n\s*\n|\n(?=\s*(?:[-\u2022*]|\d+[.)])\s)|(?<=[.!?])(?<![A-Z]\.[A-Z]\.)(?<!\b(?:No|Nr|Mr|Ms|Mrs|Dr|Art|Ref|Inc|Ltd)\.)\s+(?=[A-Z\u00c0-\u00dd])/).map(function (s) { return s.replace(/\s+/g, " ").trim(); }).filter(function (s) {
+      return s.length > 8 && s.length < 600 && !NO_ASK.test(s) && (ASK.test(s.replace(OPENING, "")) || (/\?$/.test(s) && !/^https?:/.test(s)));
+    }).filter(function (s, i, l) { return !(/:$/.test(s) && i < l.length - 1); }).slice(0, 8).map(function (s) { return { value: s, info: STATED.test(s), acts: STATED.test(s) ? ["for information"] : ACTS.filter(function (a) { return a[1].test(s); }).map(function (a) { return a[0]; }) }; });
+  }
+
+  /** The automatic mail that delivers a document of the patent office: label lines with their values. */
+  function findPostItem(subject, text) {
+    var office = (/\b(EPO|OCNL)[ -]poststuk\b/i.exec(text) || /^\s*(EPO|OCNL)[ -]poststuk\b/i.exec(subject) || [])[1]; if (!office) { return null; }
+    var lines = text.split("\n"), fields = [], cur = null;
+    lines.forEach(function (l) {
+      var m = /^\s*(omschrijving|diary entry\s*\/\s*action|diary entry|actie[^:\n]{0,60})\s*(?::\s*(.*))?$/i.exec(l);
+      if (m && (m[2] !== undefined || !/^actie\s+(?:is|van|voor|nodig)/i.test(l))) { cur = { label: m[1].trim(), value: (m[2] || "").trim(), gap: 0 }; fields.push(cur); }
+      else if (cur && l.trim()) { if (SIGNOFF.test(l) || (cur.value && cur.gap)) { cur = null; } else { cur.value += (cur.value ? "; " : "") + l.trim(); } }
+      else if (cur) { cur.gap = 1; }
+    });
+    fields = fields.filter(function (f) { return f.value; }); if (!fields.length) { return null; } // Without the label lines it is an ordinary email about such a letter.
+    return { office: office.toUpperCase(), fields: fields, before: text.slice(0, Math.max(0, text.search(/\S[^\n]*\b(?:EPO|OCNL)[ -]poststuk\b/i))) };
+  }
+
+  /** The part of the email that really speaks: a colleague who only forwards something is skipped. */
+  function speaker(mail, parts) {
+    var home = domain(mail.me), from = domain((mail.from || {}).emailAddress), internal = !!home && from === home;
+    var out = { text: parts.own, address: (mail.from || {}).emailAddress || "", internal: internal, forwarded: false, name: "" }, fyi = FYI.exec(parts.own), own = message(parts.own).replace(/\s+/g, " ").trim();
+    out.fyi = fyi ? fyi[1] : "";
+    if (!internal || !parts.earlier || own.length > 160 || findAsks(parts.own).length || !(fyi || /^\s*(?:\[[^\]]*\]\s*)*(?:fw|fwd|doorst|wg)\s*:/i.test(mail.subject || ""))) { return out; }
+    var head = /^\s*(?:from|van|von|de)\s*:\s*(.*)$/im.exec(parts.earlier); if (!head) { return out; }
+    var address = (/[\w.+-]+@[\w.-]+\w/.exec(head[1]) || [""])[0], rest = parts.earlier.slice(head.index + head[0].length).split("\n");
+    while (rest.length && (!rest[0].trim() || /^\s*(?:to|aan|an|cc|sent|date|verzonden|datum|gesendet|subject|onderwerp|betreff|importance|attachments|bijlagen)\s*:/i.test(rest[0]))) { rest.shift(); }
+    return { text: splitQuoted(rest.join("\n")).own, address: address, internal: !!address && domain(address) === home, forwarded: true, fyi: out.fyi, name: head[1].replace(/\s*[<\[(].*$/, "").trim() || address };
+  }
+
+  function overview(mail, sp, all, post, dates) {
+    var asks = all.filter(function (x) { return !x.info; }), home = domain(mail.me), others = ((mail.to || []).length ? mail.to : mail.cc || []).map(function (x) { return domain(x.emailAddress); }).filter(Boolean);
+    var d = domain(sp.address), r = {}, t = core(sp.text), m, decide = asks.some(function (x) { return DECIDE.test(x.value) && x.acts.join() !== "confirmation of receipt"; });
+    if (!post && !sp.forwarded && /^(?:EPO|OCNL)[ -]?post\b/i.test((mail.from || {}).displayName || "")) { post = { office: /^\w+/.exec(mail.from.displayName)[0].toUpperCase() }; }
+    if (post) { r.kind = "PTO communication"; r.category = PTO; r.why = "automatic delivery of an " + post.office + " document"; }
+    else if (under(d, OFFICES)) { r.kind = "PTO communication"; r.category = PTO; r.why = "sent from " + d; }
+    else if (sp.internal && !sp.forwarded && others.length && others.indexOf(home) < 0) { r.kind = "Outgoing email"; r.why = "sent from your own organisation to " + others.filter(function (x, i) { return others.indexOf(x) === i; }).slice(0, 3).join(", "); r.category = ""; }
+    else if (sp.internal) { r.category = "Internal correspondence"; r.kind = asks.length ? "Internal instructions" : "Internal correspondence"; r.why = asks.length ? "a colleague asks something" : "sent by a colleague, no request found"; }
+    else {
+      var firm = FIRM.exec(sp.text);
+      r.category = !d ? "" : firm ? "Foreign agent correspondence" : "";
+      if (!decide && (m = REPORTED.exec(t))) { r.kind = "Filing report"; r.why = "the text says \u201c" + m[0].replace(/\s+/g, " ") + "\u201d"; }
+      else if (!decide && (m = RECEIPT.exec(t))) { r.kind = "Confirmation"; r.why = "the text says \u201c" + m[0].replace(/\s+/g, " ") + "\u201d"; }
+      else if (!d) { r.kind = "Not determined"; r.why = "no sender address available"; }
+      else if (firm) { r.kind = "Agent correspondence"; r.why = "the text mentions \u201c" + firm[0] + "\u201d"; }
+      else { r.kind = "Agent or client"; r.why = "external sender, the role is not stated"; }
+    }
+    if (sp.forwarded) { r.why += ", in the forwarded email"; r.forward = (sp.fyi ? "For information" : "Yes") + ", original from " + sp.name; }
+    // A colleague who passes on or writes something "ter info" wants no action. An agent or office document keeps its own kind.
+    if (sp.fyi && sp.internal && (sp.forwarded || !asks.length)) { r.kind = "Information only"; r.why = "a colleague " + (sp.forwarded ? "forwards" : "sends") + " this with \u201c" + sp.fyi + "\u201d"; }
+    r.reply = sp.fyi && (sp.forwarded || !asks.length) ? (asks.length && !sp.internal ? "Check: sent with \u201c" : "No, sent with \u201c") + sp.fyi + "\u201d" + (asks.length ? ". The forwarded email does contain a request" : "") : asks.length ? "Yes, see the requests below" : (m = NO_ACTION.exec(t)) ? "No, the text says \u201c" + m[0] + "\u201d" : "No request found";
+    // Urgency counts from the day of receipt and uses only dates that are stated next to a deadline word. The first date that has not passed wins.
+    var base = mail.received || mail.created, best = null, day = base ? new Date(base) : null;
+    if (day) {
+      dates.forEach(function (x) {
+        if (!x.near || x.earlier) { return; }
+        var note = x.note || "", list = /^Unclear/.test(note) ? note.match(/\d\d-\d\d-\d{4}/g) : [x.value];
+        if (x.key.charAt(0) === "~") { var q = x.key.slice(1).split("-"), y = day.getFullYear(); if (+q[1] < day.getMonth() + 1 || (+q[1] === day.getMonth() + 1 && +q[0] < day.getDate())) { y++; } list = [show(+q[0], +q[1], y)]; }
+        list.forEach(function (v) {
+          var q = v.split("-"), t = Date.UTC(+q[2], q[1] - 1, +q[0]), n = Math.round((t - Date.UTC(day.getFullYear(), day.getMonth(), day.getDate())) / 864e5), w = new Date(t).getUTCDay();
+          if (!best || (n >= 0 && (best.days < 0 || n < best.days)) || (n < 0 && best.days < 0 && n > best.days)) { best = { days: n, date: v, shown: list.length > 1 ? list.join(" or ") : v, found: x, unclear: /^Unclear/.test(note) ? "day and month unclear" : /^Year/.test(note) ? "year not stated, next one assumed" : "", weekend: w === 6 ? "a Saturday" : w === 0 ? "a Sunday" : "", where: x.where }; }
+        });
+      });
+    }
+    if (best) { best.more = dates.filter(function (x) { return x.near && !x.earlier; }).length - 1; }
+    r.deadline = best; r.urgency = !best ? "" : best.days < 0 ? "Check, already passed" : best.days <= 14 ? "Urgent" : best.days <= 30 ? "Due soon" : "Normal";
+    return r;
+  }
+
+  var LABELS = [["Applicant", "applicants?(?:\\(s\\))?|proprietors?|patentee|aanvragers?|octrooihouder|anmelder"], ["Inventor", "inventors?(?:\\(s\\))?|uitvinders?|erfinder"], ["Title", "title(?: of (?:the )?invention)?|titel"], ["Country", "country|land"], ["Application number", "(?:patent )?application (?:no|number|nr)\\.?|aanvra(?:ag|ge)?nummer|serial no\\.?"],
+    ["Filing date", "filing date|date of filing|indieningsdatum|anmeldetag"], ["Priority", "priority(?: date| number| no\\.?| claimed)?|prioriteit(?:sdatum)?"], ["Publication date", "publication date|publicatiedatum"], ["Patent number", "patent (?:no|number|nr)\\.?|octrooinummer"], ["Grant date", "grant date|date of grant|verleningsdatum"], ["Client", "client(?: name)?|cli\u00ebnt"]];
+  function findLabelled(text) {
+    return LABELS.reduce(function (acc, l) {
+      return acc.concat(all(new RegExp("^[ \\t\u2022*-]*(?:" + l[1] + ")[ \\t]*:[ \\t]*(\\S[^\\n]{1,140})$", "gim"), text, function (m) { var v = m[1].trim(); return { value: v, key: l[0] + v.toUpperCase(), label: l[0], context: "" }; }).slice(0, 3));
+    }, []);
+  }
+  function findPeriods(text) {
+    return all(/\b(?:(?:within|period of|term of|time limit of|binnen|termijn van|innerhalb von|frist von)\s+(?:a (?:period|term) of\s+)?)((?:\d{1,3}|one|two|three|four|six|twelve|een|\u00e9\u00e9n|twee|drie|vier|zes|zwei|drei|vier|sechs)\s*(?:\(\w+\)\s*)?(?:calendar |working )?(?:days?|weeks?|months?|dagen|weken|maand(?:en)?|tagen?|wochen|monat(?:en)?))\b/gi, text, function (m) { return { value: m[1].replace(/\s+/g, " "), key: around(text, m), context: around(text, m) }; });
+  }
+  /** Publication numbers in a file that was read. Application numbers are left out. */
+  function findPublications(text) {
+    return all(/(?:\b(D\d{1,2})\s*[:=.)\-]?\s*)?\b(US|EP|WO|CN|JP|KR|DE|GB|FR|NL|CA|AU|TW)[\s-]?((?:19|20)\d{2}\s?[\/-]?\s?\d{5,8}|\d{2}\/\d{5}|\d{1,3}(?:[ ,.]\d{3}){2,3}|\d{6,9})(?:\s?([ABCUY]\d?))?(?![\d.]*\d)\b/g, text, function (m) {
+      var n = m[3].replace(/\D/g, ""), c = m[2];
+      if ((c === "EP" && n.length !== 7) || (c === "WO" && n.length < 7) || (c === "US" && n.length !== 11 && (n.length < 7 || n.length > 8)) || (!m[4] && !m[1] && c !== "EP" && c !== "WO" && c !== "US")) { return null; }
+      return { value: c + n + (m[4] || ""), label: m[1] || "", context: around(text, m) };
+    });
+  }
+
+  function analyse(mail) {
+    var body = tidyBody(mail.body || ""), parts = splitQuoted(body), sp = speaker(mail, parts), post = sp.forwarded ? null : findPostItem(mail.subject || "", parts.own);
+    var spoken = [{ where: "subject", text: (mail.subject || "").replace(/_/g, " ") }, { where: "message", text: parts.own, base: 0 }].concat(sp.forwarded ? [{ where: "forwarded email", text: sp.text, base: Math.max(0, body.indexOf(sp.text, parts.own.length)) }] : []);
+    var src = spoken.concat([{ where: "attachment name", text: mail.attachments.map(function (a) { return a.name; }).join("\n").replace(/_/g, " ") }]);
+    var files = (mail.texts || []).map(function (t) { return { where: "in " + t.name, text: t.text, file: true, from: t }; }), last = [{ where: "earlier email", text: parts.earlier, base: parts.own.length, earlier: true }], everything = src.concat(files, last);
+    var dates = collect(spoken.concat(files, last), findDates).filter(function (d) { return !d.file || d.near; }); // Files are full of bibliographic dates. Only the ones next to a deadline word are useful.
+    dates.sort(function (a, b) { return (b.near ? 1 : 0) - (a.near ? 1 : 0); });
+    var asks = findAsks(post ? post.before : sp.text), ownRefs = collect(everything, findOwnRefs), voice = spoken[spoken.length - 1];
+    // Whole sentences and label values: find them back in the text, where line breaks may differ.
+    function locate(text) { var w = text.split(/[\s;]+/).filter(Boolean).map(function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }).join("[\\s;]+"), m = w && w.length < 5000 ? new RegExp(w).exec(voice.text) : null; return m ? { src: voice, at: m.index, raw: m[0] } : null; }
+    asks.forEach(function (x) { Object.assign(x, locate(x.value)); }); if (post) { post.fields.forEach(function (f) { f.hit = locate(f.value); }); }
+    // A file about another case than the email is worth a look.
+    var named = ownRefs.some(function (r) { return !r.file && !r.earlier; }); ownRefs.forEach(function (r) { r.warn = named && r.file ? "not named in the email" : ""; });
+    return { ownRefs: ownRefs, otherRefs: collect(everything, findOtherRefs), numbers: collect(everything, findNumbers).filter(function (n) { return !n.file || /application/.test(n.label); }),
+      dates: dates, topics: collect(src, findTopics), asks: asks, forwarded: sp.forwarded, post: post, facts: collect(spoken.concat(files), findLabelled), periods: collect(spoken.concat(files), findPeriods).slice(0, 12),
+      publications: collect(files, findPublications).slice(0, 60), overview: overview(mail, sp, asks, post, dates), body: body, locate: locate };
+  }
+
+  /* ---------- Copilot: a question to copy and a check of the pasted answer ---------- */
+
+  var QUESTION = ["Read the email that is open now. Answer only with the lines below, one per line. Keep the labels in English exactly as written. Use dd-mm-yyyy for dates. If something is not stated in the email, write: not stated. Do not calculate or guess a deadline.",
+    "EP&C reference:", "Associate reference:", "Email type: (in English)", "Deadline:", "Deadline type: (in English)", "Deadline source: (copy the exact sentence from the email, do not translate it)",
+    "Summary: (in Dutch, at most two sentences: what is this email really about and what does the sender want? Do not present numbers or dates that are only examples as the subject)"].join("\n");
+  var FIELDS = ["EP&C reference", "Associate reference", "Email type", "Deadline", "Deadline type", "Deadline source", "Summary"];
+  function plain(t) { return String(t).toLowerCase().replace(/[\u2018\u2019\u201c\u201d"']/g, "").replace(/\s+/g, " ").trim(); }
+
+  /** Compares each line of a pasted answer with the email. status: found, missing, unclear, opinion or none. */
+  function checkAnswer(answer, mail, a) {
+    var hay = plain([mail.subject, mail.body, mail.attachments.map(function (x) { return x.name; }).join(" ")].concat((mail.texts || []).map(function (t) { return t.text; })).join(" ")), tight = hay.replace(/[\s,]/g, "");
+    var lines = String(answer).replace(/\*\*/g, "").split(/\r?\n/), out = [];
+    FIELDS.forEach(function (f) {
+      var head = new RegExp("^[\\s\\-\u2022*|]*" + f.replace("&", "(?:&|&amp;|and)") + "\\s*[:|]\\s*(.*)$", "i"), v = null;
+      lines.forEach(function (l) { var m = head.exec(l); if (m && v === null) { v = m[1].replace(/\s*\|\s*$/, "").trim(); }
+        // A summary can run on over more lines, or start below its label.
+        else if (f === "Summary" && v !== null && l.trim() && !FIELDS.some(function (x) { return l.replace(/^[\s\-\u2022*|]+/, "").toLowerCase().indexOf(x.toLowerCase()) === 0; })) { v = (v + " " + l.trim()).trim(); } });
+      if (v === null) { return; }
+      var status = "missing";
+      if (!v || /^(not stated|niet vermeld|none|n\/a|not applicable|unknown)\.?$/i.test(v)) { status = "none"; v = v || "not stated"; }
+      else if (f === "Email type" || f === "Deadline type" || f === "Summary") { status = "opinion"; }
+      else if (f === "Deadline") {
+        var d = findDates(v)[0];
+        if (d) { var iso = d.value; if (a.dates.some(function (x) { return !/^Unclear/.test(x.note || "") && x.value === iso; })) { status = "found"; } else if (a.dates.some(function (x) { return /^Unclear/.test(x.note || "") && (x.note.indexOf(iso) >= 0 || x.value === iso); })) { status = "unclear"; } }
+      }
+      else if (f === "Deadline source") { var q = plain(v).replace(/[.]$/, ""); status = q.length > 7 && hay.indexOf(q) >= 0 ? "found" : "missing"; }
+      else { var parts = v.split(/\s*[;,]\s*|\s+and\s+/).filter(Boolean); status = parts.every(function (x) { return tight.indexOf(plain(x).replace(/[\s,]/g, "")) >= 0; }) ? "found" : "missing"; }
+      out.push({ field: f, value: v, status: status });
+    });
+    return out;
+  }
+
+  /* ---------- ZIP contents, read locally from the file index ---------- */
+
+  function listZip(b) {
+    var v = new DataView(b.buffer, b.byteOffset, b.byteLength), e = -1, i;
+    for (i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) { if (v.getUint32(i, true) === 0x06054b50) { e = i; break; } }
+    if (e < 0) { throw new Error("This is not a readable ZIP file."); }
+    var n = v.getUint16(e + 10, true), p = v.getUint32(e + 16, true), out = [];
+    if (p === 0xffffffff) { throw new Error("This ZIP format is too large to list."); }
+    for (i = 0; i < n && p + 46 <= b.length; i++) {
+      if (v.getUint32(p, true) !== 0x02014b50) { break; }
+      var flags = v.getUint16(p + 8, true), len = v.getUint16(p + 28, true), name = new TextDecoder(flags & 0x800 ? "utf-8" : "windows-1252").decode(b.subarray(p + 46, p + 46 + len));
+      if (!/\/$/.test(name)) { out.push({ name: name, size: v.getUint32(p + 24, true), locked: (flags & 1) === 1, method: v.getUint16(p + 10, true), packed: v.getUint32(p + 20, true), at: v.getUint32(p + 42, true) }); }
+      p += 46 + len + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+    }
+    return out;
+  }
+
+  /** Unpacks one file from a ZIP in memory. Stops when it grows larger than the limit. */
+  async function unzip(b, f) {
+    var v = new DataView(b.buffer, b.byteOffset, b.byteLength); if (f.locked) { throw new Error("password protected"); }
+    if (f.at + 30 > b.length || v.getUint32(f.at, true) !== 0x04034b50) { throw new Error("damaged ZIP"); }
+    var from = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true), data = b.subarray(from, from + f.packed);
+    if (f.method === 0) { return data.slice(); }
+    if (f.method !== 8 || typeof DecompressionStream !== "function") { throw new Error("this ZIP format cannot be unpacked here"); }
+    var reader = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader(), chunks = [], total = 0;
+    for (;;) { var r = await reader.read(); if (r.done) { break; } total += r.value.length; if (total > MAX_ZIP) { reader.cancel(); throw new Error("larger than 25 MB"); } chunks.push(r.value); }
+    var out = new Uint8Array(total), p = 0; chunks.forEach(function (c) { out.set(c, p); p += c.length; }); return out;
+  }
+
+  /* ---------- Reading attachments, in this panel only ---------- */
+
+  var pdfReader = null;
+  /** Opens a PDF in memory. A copy goes to the reader, because the reader keeps what it gets. */
+  async function openPdf(bytes) {
+    var here = new URL("pdf/", document.baseURI).href, lib;
+    if (!pdfReader) { pdfReader = import("./pdf/pdf.min.mjs").then(function (l) { l.GlobalWorkerOptions.workerSrc = here + "pdf.worker.min.mjs"; return l; }); pdfReader.catch(function () { pdfReader = null; }); }
+    try { lib = await pdfReader; } catch (e) { throw new Error("the PDF reader could not be loaded"); }
+    var task = lib.getDocument({ data: bytes.slice(), wasmUrl: here });
+    try { return { doc: await task.promise, close: function () { task.destroy(); } }; } catch (e) { task.destroy(); throw new Error(e && e.name === "PasswordException" ? "password protected" : "not a readable PDF"); }
+  }
+  async function pageItems(doc, n) { return (await (await doc.getPage(n)).getTextContent()).items.map(function (x) { return { text: (x.str || "") + (x.hasEOL ? "\n" : ""), len: (x.str || "").length, t: x.transform, w: x.width, h: x.height }; }); }
+  async function pdfText(bytes) {
+    var pdf = await openPdf(bytes), text = "", total = pdf.doc.numPages, n = Math.min(total, MAX_PAGES);
+    try { for (var i = 1; i <= n; i++) { text += (await pageItems(pdf.doc, i)).map(function (x) { return x.text; }).join("") + "\f\n"; } } finally { pdf.close(); }
+    return { text: text, note: total > n ? "first " + n + " of " + total + " pages" : total + (total === 1 ? " page" : " pages") };
+  }
+  async function wordText(bytes) {
+    var f = listZip(bytes).filter(function (x) { return x.name === "word/document.xml"; })[0]; if (!f) { throw new Error("not a readable Word file"); }
+    var xml = new DOMParser().parseFromString(new TextDecoder().decode(await unzip(bytes, f)), "application/xml"), out = "";
+    Array.prototype.forEach.call(xml.getElementsByTagName("*"), function (n) { if (n.localName === "p") { out += "\n"; } else if (n.localName === "t") { out += n.textContent; } else if (n.localName === "tab") { out += " "; } });
+    return { text: out, note: "Word" };
+  }
+  /** Reads one file, or every PDF and Word file in a ZIP. Returns [{name, text, note} or {name, error}]. */
+  async function readFile(name, bytes, room) {
+    if (/\.zip$/i.test(name)) {
+      var out = [], index = listZip(bytes), list = index.filter(function (f) { return /\.(pdf|docx)$/i.test(f.name); }), rest = index.filter(function (f) { return list.indexOf(f) < 0; });
+      for (var i = 0; i < list.length; i++) {
+        var inner = list[i].name; if (out.length >= room) { out.push({ name: name, error: (list.length - i) + " more file(s), limit reached" }); break; }
+        try { skipped(inner); out = out.concat(await readFile(inner, await unzip(bytes, list[i]), 1)); } catch (e) { out.push({ name: inner, error: e.message }); }
+      }
+      if (rest.length) { out.push({ name: name, error: "also inside, other file types: " + rest.slice(0, 20).map(function (f) { return f.name; }).join(", ") + (rest.length > 20 ? " and " + (rest.length - 20) + " more" : "") }); }
+      return out.length ? out : [{ name: name, error: "empty ZIP" }];
+    }
+    var r = await (/\.pdf$/i.test(name) ? pdfText(bytes) : wordText(bytes)), text = r.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a position in the text stays a position in the file.
+    if (text.replace(/\s/g, "").length < 40) { return [{ name: name.split("/").pop(), error: "no readable text, probably a scan", bytes: bytes }]; }
+    return [{ name: name.split("/").pop(), text: text, note: r.note, bytes: bytes }];
+  }
+  // Claims, descriptions, drawings and cited publications hold nothing that this panel looks for.
+  function skipped(name) { var k = fileKind(name.split("/").pop()); if (k && /^(?:Text|Drawings|Literature)$/.test(k.category)) { throw new Error(k.type.toLowerCase() + ", skipped"); } }
+  function readable(a) { return !a.inline && a.type === "file" && /\.(pdf|docx|zip)$/i.test(a.name); }
+
+  async function readAttachments(item, mail, progress, alive) {
+    var out = [], list = mail.attachments.filter(readable);
+    for (var i = 0; i < list.length && alive(); i++) {
+      var a = list[i]; progress("Reading " + (i + 1) + " of " + list.length);
+      try {
+        skipped(a.name);
+        if (a.size > MAX_ZIP) { throw new Error("larger than 25 MB"); }
+        if (out.length >= MAX_FILES) { throw new Error("limit of " + MAX_FILES + " files reached"); }
+        var got = await readFile(a.name, await content(item, a), MAX_FILES - out.length); got.forEach(function (g) { g.id = a.id; }); out = out.concat(got);
+      } catch (e) { out.push({ name: a.name, id: a.id, error: e.message }); }
+    }
+    return out;
+  }
+
+  /* ---------- Outlook access ---------- */
+
+  function call(start, ms) {
+    return new Promise(function (resolve, reject) {
+      var t = setTimeout(function () { reject(new Error("Outlook did not answer in time.")); }, ms || 20000);
+      try { start(function (r) { clearTimeout(t); if (r && r.status === "succeeded") { resolve(r.value); } else { reject(new Error((r && r.error && r.error.message) || "Outlook returned an error.")); } }); } catch (e) { clearTimeout(t); reject(e); }
+    });
+  }
+  function supports(v) { try { return Office.context.requirements.isSetSupported("Mailbox", v); } catch (e) { return false; } }
+  function orNull(p) { return p.catch(function () { return null; }); }
+
+  async function content(item, att) {
+    var c = await call(function (cb) { item.getAttachmentContentAsync(att.id, cb); }, 60000); if (c.format !== "base64") { throw new Error("Outlook does not supply this as a file"); }
+    var bin = atob(c.content), bytes = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); } return bytes;
+  }
+
+  async function readMail(item) {
+    var box = Office.context.mailbox;
+    var r = await Promise.all([
+      call(function (cb) { item.body.getAsync("html", cb); }).then(htmlToText).catch(function () { return ""; }).then(function (t) { return t || call(function (cb) { item.body.getAsync("text", cb); }); }).then(function (t) { return { text: t }; }, function (e) { return { error: e.message }; }),
+      supports("1.8") ? orNull(call(function (cb) { item.getAllInternetHeadersAsync(cb); })) : null
+    ]);
+    var m = /^Received:([\s\S]*?)(?=\r?\n[^\s])/im.exec(String(r[1] || "") + "\nX"), received = m ? new Date(m[1].replace(/\s+/g, " ").split(";").pop().trim()) : null;
+    return {
+      me: (box.userProfile && box.userProfile.emailAddress) || "", texts: [], read: [], subject: item.subject, from: item.from || {}, to: item.to || [], cc: item.cc || [], body: r[0].text || "", bodyError: r[0].error || "",
+      received: received && !isNaN(received) ? received : null, created: item.dateTimeCreated || null,
+      attachments: (item.attachments || []).map(function (a) { return { id: a.id, name: a.name || "(no name)", size: a.size, inline: a.isInline === true, type: String(a.attachmentType) }; })
+    };
+  }
+
+  /* ---------- Screen ---------- */
+
+  function el(tag, props) {
+    var n = document.createElement(tag); Object.keys(props || {}).forEach(function (k) { if (k in n) { n[k] = props[k]; } else { n.setAttribute(k, props[k]); } });
+    for (var i = 2; i < arguments.length; i++) { if (arguments[i]) { n.append(arguments[i]); } } return n;
+  }
+  async function copy(text, btn) {
+    var ok = false, old = btn.textContent;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
+      var t = el("textarea", { value: text }); t.style.cssText = "position:fixed;opacity:0"; document.body.append(t); t.select(); try { ok = document.execCommand("copy"); } catch (x) { ok = false; } t.remove(); btn.focus();
+    }
+    btn.textContent = ok ? "Copied" : "Not copied"; btn.classList.toggle("done", ok);
+    setTimeout(function () { btn.textContent = old; btn.classList.remove("done"); }, 1300);
+  }
+  function badge(value) { var b = el("button", { type: "button", className: "badge", textContent: "P", title: "Copy " + value, "aria-label": "Copy " + value }); b.onclick = function () { copy(value, b); }; return b; }
+  function tag(text, cls) { return el("span", { className: "tag " + (cls || ""), textContent: text }); }
+  function section(title, rows, into) { if (rows.length) { var ul = el("ul"); rows.forEach(function (r) { ul.append(r); }); (into || app).append(el("section", {}, el("h2", { textContent: title }), ul)); } }
+  function size(n) { return typeof n !== "number" ? "" : n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB"; }
+  function when(d) { return d ? show(d.getDate(), d.getMonth() + 1, d.getFullYear()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) : ""; }
+  function person(p) { return p.displayName && p.displayName !== p.emailAddress ? p.displayName + " <" + p.emailAddress + ">" : p.emailAddress || ""; }
+  function found(x, open) { return el("li", {}, valueNode(x.value, open), /^(?:Unclear|Year)/.test(x.note || "") ? null : badge(x.value), x.near ? tag("near \u201c" + x.near + "\u201d", "near") : null, x.label ? tag(x.label) : null, x.note || x.warn ? tag(x.note || x.warn, "warn") : null, tag(x.where), x.context && x.where !== "subject" && x.context !== x.value ? el("span", { className: "context", textContent: x.context }) : null); }
+
+  function copilotSection(mail, a) {
+    var ask = el("button", { type: "button", textContent: "Copy instruction for Copilot" }), box = el("textarea", { rows: 4, placeholder: "Paste Copilot\u2019s answer here", "aria-label": "Copilot\u2019s answer" }), check = el("button", { type: "button", textContent: "Check the answer" }), out = el("ul");
+    ask.onclick = function () { copy(QUESTION, ask); };
+    check.onclick = function () {
+      var rows = checkAnswer(box.value, mail, a), labels = { found: ["in the email", "ok"], missing: ["not found in the email", "bad"], unclear: ["day and month unclear in the email", "warn"], opinion: ["Copilot\u2019s judgement", ""], none: ["not stated", ""] };
+      out.replaceChildren();
+      if (!rows.length) { out.append(el("li", { textContent: "No known lines found. Use the copied instruction so that the answer has the right form." })); return; }
+      rows.forEach(function (r) { out.append(el("li", {}, el("span", { className: "muted", textContent: r.field + ": " }), el("span", { className: "value", textContent: r.value }), r.status === "none" ? null : badge(r.value), tag(labels[r.status][0], labels[r.status][1]))); });
+    };
+    return el("details", {}, el("summary", { textContent: "Dutch summary by Copilot" }), el("p", { className: "muted", textContent: "1. Copy the instruction and paste it into Copilot, with this email open. 2. Paste Copilot\u2019s answer here. The panel checks the references and the deadline against the email." }), el("div", { className: "bar" }, ask), box, el("div", { className: "bar" }, check), out);
+  }
+
+  /* ---------- Source view: the email text or the file, with the value marked ---------- */
+
+  var viewer = null;
+  function closeViewer() { if (viewer) { var v = viewer; viewer = null; document.removeEventListener("keydown", v.key); if (v.pdf) { v.pdf.close(); } v.box.remove(); if (v.back && v.back.isConnected) { v.back.focus(); } } }
+  function openViewer(title) {
+    closeViewer(); var body = el("div", { className: "vbody", tabIndex: 0 }), bar = el("div", { className: "vbar" }), back = el("button", { type: "button", textContent: "Back" });
+    var v = viewer = { back: document.activeElement, bar: bar, body: body, pdf: null, box: el("div", { className: "viewer", role: "dialog", "aria-label": title }, el("div", { className: "vhead" }, back, el("strong", { textContent: title, title: title })), bar, body) };
+    v.key = function (e) { if (e.key === "Escape") { closeViewer(); } }; document.addEventListener("keydown", v.key);
+    back.onclick = closeViewer; document.body.append(v.box); back.focus(); return v;
+  }
+  function showText(title, text, at, length) {
+    var v = openViewer(title), mark = el("mark", { textContent: text.slice(at, at + length) });
+    v.bar.remove(); v.body.append(el("div", { className: "vtext" }, text.slice(0, at), length ? mark : null, text.slice(at + length))); if (length) { mark.scrollIntoView({ block: "center" }); }
+  }
+  async function showPdf(name, bytes, page, from, length) {
+    var v = openViewer(name), now = page || 1, scale = 0, turn = 0, label = el("span", { className: "muted" }), sheet = el("div", { className: "sheet" });
+    function button(text, name, fn) { var b = el("button", { type: "button", textContent: text, "aria-label": name, title: name }); b.onclick = fn; v.bar.append(b); return b; }
+    var prev = button("\u2039", "Previous page", function () { now--; draw(); }), next = button("\u203a", "Next page", function () { now++; draw(); }); v.bar.append(label);
+    button("\u2212", "Smaller", function () { scale = Math.max(0.4, scale / 1.25); draw(); }); button("+", "Larger", function () { scale = Math.min(4, scale * 1.25); draw(); });
+    v.body.append(el("p", { className: "muted", textContent: "Opening" }));
+    // Letters differ in width. A general font gives the proportions, which is close enough to mark a word.
+    var pen = document.createElement("canvas").getContext("2d"); pen.font = "40px Arial, sans-serif";
+    function part(text, n, len) { var all = pen.measureText(text.slice(0, len)).width; return all ? pen.measureText(text.slice(0, n)).width / all : n / len; }
+    async function draw() {
+      var mine = ++turn, doc = v.pdf.doc; prev.disabled = now <= 1; next.disabled = now >= doc.numPages; label.textContent = "p. " + now + " of " + doc.numPages;
+      try {
+        var pg = await doc.getPage(now), base = pg.getViewport({ scale: 1 }), fit = (v.body.clientWidth - 16) / base.width;
+        // Fit to the panel, but never so small that the text cannot be read.
+        if (!scale) { scale = Math.min(2, Math.max(fit, 1.1)); }
+        var ratio = Math.min(2, window.devicePixelRatio || 1), view = pg.getViewport({ scale: scale }), big = pg.getViewport({ scale: scale * ratio }), canvas = el("canvas", { width: Math.floor(big.width), height: Math.floor(big.height) });
+        canvas.style.width = view.width + "px"; canvas.style.height = view.height + "px";
+        await pg.render({ canvas: canvas, viewport: big }).promise; if (viewer !== v || mine !== turn) { return; }
+        sheet.replaceChildren(canvas); sheet.style.width = view.width + "px"; v.body.replaceChildren(sheet);
+        if (now === page && length) {
+          var items = await pageItems(doc, now), pos = 0, first = null; if (viewer !== v || mine !== turn) { return; }
+          items.forEach(function (x) {
+            var a = Math.max(from, pos) - pos, b = Math.min(from + length, pos + x.len) - pos; pos += x.text.length; if (b <= a || !x.w) { return; }
+            // Corners of the marked part, from page to screen. Works for turned pages too.
+            var t = x.t, size = Math.hypot(t[0], t[1]) || 1, ux = t[0] / size, uy = t[1] / size, h = x.h || Math.hypot(t[2], t[3]), vx = -uy, vy = ux, m = view.transform, xs = [], ys = [];
+            [[a, -0.25], [b, -0.25], [a, 1], [b, 1]].forEach(function (c) { var along = part(x.text, c[0], x.len) * x.w, px = t[4] + ux * along + vx * c[1] * h, py = t[5] + uy * along + vy * c[1] * h; xs.push(m[0] * px + m[2] * py + m[4]); ys.push(m[1] * px + m[3] * py + m[5]); });
+            var hit = el("div", { className: "hit" }); hit.style.left = Math.min.apply(null, xs) - 2 + "px"; hit.style.top = Math.min.apply(null, ys) + "px"; hit.style.width = Math.max.apply(null, xs) - Math.min.apply(null, xs) + 4 + "px"; hit.style.height = Math.max.apply(null, ys) - Math.min.apply(null, ys) + "px"; sheet.append(hit); first = first || hit;
+          });
+          if (first) { first.scrollIntoView({ block: "center", inline: "center" }); }
+        }
+      } catch (e) { if (viewer === v && mine === turn) { v.body.replaceChildren(el("p", { className: "muted", textContent: "This page could not be shown. Open the file in Outlook." })); } }
+    }
+    try { var pdf = await openPdf(bytes); if (viewer !== v) { pdf.close(); return; } v.pdf = pdf; await draw(); }
+    catch (e) { if (viewer === v) { v.body.replaceChildren(el("p", { className: "muted", textContent: "This file could not be shown: " + e.message + "." })); } }
+  }
+  function showFile(f, at, length) {
+    if (!/\.pdf$/i.test(f.name)) { showText(f.name, f.text || "", at || 0, length || 0); return; }
+    var before = (f.text || "").slice(0, at || 0), cut = before.lastIndexOf("\f"); showPdf(f.name, f.bytes, before.split("\f").length, cut < 0 ? before.length : before.length - cut - 2, length || 0);
+  }
+  /** Opens the place where a value was found. Returns null when there is nothing to open. */
+  function sourceOf(x, mail, a) {
+    var s = x && x.src; if (!s || !x.raw) { return null; }
+    if (s.from) { return function () { showFile(s.from, x.at, x.raw.length); }; }
+    var head = "Subject: " + (mail.subject || "") + "\n\n";
+    if (s.where === "subject") { return function () { showText("Email", head + a.body, 9 + x.at, x.raw.length); }; }
+    return typeof s.base === "number" ? function () { showText("Email", head + a.body, head.length + s.base + x.at, x.raw.length); } : null;
+  }
+  function valueNode(text, open, cls) { if (!open) { return el("span", { className: cls || "value", textContent: text }); } var b = el("button", { type: "button", className: (cls || "value") + " open", textContent: text, title: "Show where this was found" }); b.onclick = open; return b; }
+
+  function notice(title, text) { closeViewer();  app.replaceChildren(el("div", { className: "notice", role: "status" }, el("strong", { textContent: title }), el("div", { textContent: text }))); }
+
+  function deadlineText(d) { return [d.days < 0 ? -d.days + " day(s) before receipt" : d.days + " day(s) after receipt", d.weekend, d.unclear, d.where, d.more ? d.more + " other deadline date(s) below" : ""].filter(Boolean).join(", "); }
+
+  /** True when nothing ties the email to a case. A hint only, because a sender can forget the reference. */
+  function noCase(a) { return !a.post && !a.overview.deadline && !a.ownRefs.length && !a.otherRefs.length && !a.numbers.some(function (n) { return /application/.test(n.label); }); }
+
+  /** The rows at the top, also used by Copy all: [label, value, explanation, class, false when there is nothing sure to copy, source]. */
+  function glanceRows(a) {
+    var o = a.overview, rows = [], loose = noCase(a);
+    if (loose) { rows.push(["Case", "", "no reference or deadline found, probably not about a specific case"]); }
+    function refs(label, list) { var now = list.filter(function (x) { return !x.earlier && !x.warn && !/^after/.test(x.label || ""); }).slice(0, 3); if (!now.length) { rows.push([label, "", "not found"]); } now.forEach(function (x, i) { x.top = true; rows.push([i ? "" : label, x.value, x.where === "subject" ? "" : x.where, "", true, x]); }); }
+    if (!loose) { refs("EP&C ref.", a.ownRefs); }
+    if (!loose && (o.kind !== "Outgoing email" || a.otherRefs.length)) { refs(o.kind === "Outgoing email" ? "Other ref." : "Their ref.", a.otherRefs); }
+    if (a.post) { a.post.fields.forEach(function (f) { rows.push([f.label, f.value, "", "", true, f.hit]); }); }
+    if (o.forward) { rows.push(["Forwarded", "", o.forward]); }
+    var said = /\u201c(.+?)\u201d/.exec(o.why); rows.push(["Kind", o.kind, o.why, "", false, said ? a.locate(said[1]) : null]); if (o.category) { rows.push(["Category", o.category, ""]); }
+    if (a.topics.length) { rows.push(["About", "", a.topics.map(function (t) { return t.value; }).join(", ")]); }
+    if (o.kind !== "Outgoing email") { rows.push(["Reply asked", "", o.reply, /^(?:Yes|Check)/.test(o.reply) ? "strong" : ""]); }
+    if (!loose) { rows.push(o.deadline ? ["Deadline", o.deadline.shown, o.urgency + ". " + deadlineText(o.deadline), /^(?:Urgent|Due|Check)/.test(o.urgency) ? "hot" : "", !o.deadline.unclear, o.deadline.found] : ["Deadline", "", "no date found next to a deadline word"]); }
+    return rows;
+  }
+
+  function summaryText(mail, a) {
+    function list(t, rows) { return rows.length ? [t + ":"].concat(rows.map(function (x) { return "  " + (x.label ? x.label + ": " : "") + x.value + (x.note || x.warn ? " [" + (x.note || x.warn) + "]" : "") + (x.where ? " (" + x.where + ")" : "") + (x.near ? ": " + x.context : ""); })) : []; }
+    return ["Subject: " + mail.subject, "From: " + person(mail.from), (mail.received ? "Received: " : "Created: ") + when(mail.received || mail.created)]
+      .concat(glanceRows(a).map(function (r) { return (r[0] ? r[0] + ": " : "  ") + [r[1], r[2]].filter(Boolean).join(", "); }))
+      .concat(list("Requests", a.asks), list("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; })), list("Patent numbers", a.numbers), list("Dates, not checked", a.dates), list("Periods, not calculated", a.periods), list("Case data", a.facts), list("Publications in files", a.publications),
+        list("Attachments", mail.attachments.filter(function (x) { return !x.inline; }).map(function (x) { return { value: x.name }; }))).join("\n");
+  }
+
+  /** The kind of document that the first pages name first. */
+  function official(text) {
+    var first = null; text = text.slice(0, 4000);
+    TOPICS.forEach(function (t) { var m = t[2] === PTO ? t[1].exec(text) : null; if (m && (!first || m.index < first.at)) { first = { at: m.index, name: t[0] }; } }); return first ? ", mentions " + first.name.toLowerCase() : "";
+  }
+  function attachmentRow(item, att, mail, mySeq) {
+    var k = fileKind(att.name), nota = /(?:^|[ _-])nota(?:[ _.-]|$)/i.test(att.name) || (k && k.type === "Invoice");
+    var open = /\.pdf$/i.test(att.name) && att.type === "file" && supports("1.8") ? async function () {
+      var had = mail.read.filter(function (t) { return t.id === att.id && t.bytes; })[0], b = this; if (had) { showFile(had); return; }
+      b.disabled = true; try { var bytes = await content(item, att); if (mySeq === seq) { showPdf(att.name, bytes); } } catch (e) { if (mySeq === seq) { showText(att.name, "This file could not be opened: " + e.message, 0, 0); } } b.disabled = false;
+    } : null;
+    var li = el("li", {}, valueNode(att.name, open), badge(att.name), tag(att.type === "item" ? "attached email" : att.type === "cloud" ? "cloud file" : size(att.size)),
+      nota ? tag("possibly an invoice", "warn") : k ? tag(k.type) : null, k && !nota && k.category !== k.type ? tag(k.category) : null);
+    mail.read.forEach(function (t) { if (t.id === att.id) { var inside = t.name !== att.name; li.append(el("span", { className: "context" }, inside ? valueNode(t.name, t.bytes ? function () { showFile(t); } : null, "plain") : null, (inside ? ": " : "") + (t.error || "read, " + t.note + official(t.text)))); } });
+    return li;
+  }
+
+  function render(item, mail, mySeq) {
+    closeViewer();
+    var a = analyse(mail), rows = glanceRows(a), files = mail.attachments.filter(function (x) { return !x.inline; }), can = files.filter(readable).length;
+    var copyAll = el("button", { type: "button", textContent: "Copy all" }), bar = el("div", { className: "bar" }, copyAll), dl = el("dl", { className: "meta" });
+    copyAll.onclick = function () { copy(summaryText(mail, a), copyAll); };
+    if (can && supports("1.8")) {
+      var read = el("button", { type: "button", textContent: mail.read.length ? "Read attachments again" : "Read attachments (" + can + ")" });
+      read.onclick = async function () {
+        read.disabled = true;
+        var got = await readAttachments(item, mail, function (t) { read.textContent = t; }, function () { return mySeq === seq; }); if (mySeq !== seq) { return; }
+        mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); render(item, mail, mySeq);
+      };
+      bar.append(read);
+    }
+    rows.forEach(function (r) { dl.append(el("dt", { textContent: r[0] }), el("dd", { className: r[3] || "" }, r[1] ? valueNode(r[1], sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null, r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null)); });
+    app.replaceChildren(el("p", { className: "subject", textContent: mail.subject || "(no subject)" }));
+    if (mail.bodyError) { app.append(el("div", { className: "notice", textContent: "The text of this email could not be read, so this overview is incomplete. " + mail.bodyError })); }
+    app.append(dl, bar);
+    section(a.forwarded ? "Requests in the forwarded email" : a.overview.kind === "Outgoing email" ? "Requests you sent" : "Requests", a.asks.map(function (x) { var li = el("li", {}, valueNode(x.value, sourceOf(x, mail, a), "ask"), badge(x.value)); x.acts.forEach(function (t) { li.append(tag(t)); }); return li; }));
+    function shown(x) { return found(x, sourceOf(x, mail, a)); }
+    var also = noCase(a) && a.dates.length + a.numbers.length + a.periods.length ? el("details", {}, el("summary", { textContent: "Also mentioned (" + (a.dates.length + a.numbers.length + a.periods.length) + ")" })) : null; if (also) { app.append(also); }
+    section("Dates", a.dates.slice(0, 25).map(shown), also); section("Periods, not calculated", a.periods.map(shown), also);
+    section("Patent numbers", a.numbers.map(shown), also); section("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; }).map(shown)); section("Case data", a.facts.map(shown));
+    section("Publications in files", a.publications.map(function (x) { var li = shown(x); li.insertBefore(el("a", { href: "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }));
+    section("Attachments", files.map(function (f) { return attachmentRow(item, f, mail, mySeq); }));
+    app.append(copilotSection(mail, a), el("p", { className: "muted", textContent: "Found with fixed rules, without AI. Click a value to see where it was found. Version " + VERSION + ", read-only." }));
+  }
+
+  async function update() {
+    var mySeq = ++seq, item = null;
+    try { item = Office.context.mailbox.item; } catch (e) { item = null; }
+    if (!item) { notice("No email selected", "Select one email to see its details."); return; }
+    if (item.itemType !== "message" || typeof item.subject !== "string") { notice("Not an email", "This panel only works with emails, not with drafts or appointments."); return; }
+    app.replaceChildren(el("p", { className: "muted", role: "status", textContent: "Reading email" }));
+    try { var mail = await readMail(item); if (mySeq === seq) { render(item, mail, mySeq); } }
+    catch (e) { if (mySeq === seq) { notice("This email could not be read", String(e.message || e)); } }
+  }
+
+  async function begin(info) {
+    if (live) { return; }
+    if (!info || info.host !== "Outlook" || !Office.context.mailbox) { notice("Open this from Outlook", "This page only works as an add-in inside Outlook."); return; }
+    live = true;
+    try { Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, update, function () { /* Without this event the panel still works for the email it was opened on. */ }); } catch (e) { /* Same. */ }
+    update();
+  }
+  function start() {
+    if (!window.Office || typeof Office.onReady !== "function") { notice("Outlook connection not loaded", "The Microsoft file that this panel needs could not be loaded. Check the internet connection and open the panel again."); return; }
+    app.replaceChildren(el("p", { className: "muted", role: "status", textContent: "Connecting to Outlook" }));
+    setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there."); } }, START_LIMIT);
+    Office.onReady().then(begin);
+  }
+  window.EPCMailInfo = { analyse: analyse, listZip: listZip, checkAnswer: checkAnswer, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind }; // For tests only.
+  start();
+})();

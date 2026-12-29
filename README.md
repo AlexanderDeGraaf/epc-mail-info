@@ -1,0 +1,11 @@
+# EP&C Mail Info
+
+Read-only Outlook add-in. Shows references, dates, requests and attachments of the selected email with fixed rules, without AI.
+
+- `mailinfo.html`, `mailinfo.css`, `mailinfo.js`: the panel
+- `pdf/`: the PDF reader (pdf.js) with its licences
+- `assets/`: icons
+
+All paths inside these files are relative. To host this on another server, copy the files and change only the web address in the Outlook manifest.
+
+This repository is public. Never add emails, case data or credentials.
