@@ -30,6 +30,7 @@ li a { color: var(--focus); margin-left: 6px; font-size: 12px; }
 .tag.ok { background: #dff1e5; color: #135c30; } .tag.bad { background: #fde7e6; color: #96201a; }
 .notice { border: 1px solid #d9a441; background: #fff8ea; border-radius: 4px; padding: 9px 11px; margin-top: 10px; }
 .bar { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+.claude input { width: 100%; font: inherit; border: 1px solid #bcc4cf; border-radius: 4px; padding: 6px 8px; }
 textarea { width: 100%; font: inherit; border: 1px solid #bcc4cf; border-radius: 4px; padding: 6px 8px; margin-top: 8px; resize: vertical; }
 button.open { border: 0; background: none; padding: 0; text-align: left; border-radius: 2px; text-decoration: underline dotted #9aa4b1; text-underline-offset: 3px; overflow-wrap: anywhere; }
 button.open:hover { background: #fff3c4; text-decoration-style: solid; }

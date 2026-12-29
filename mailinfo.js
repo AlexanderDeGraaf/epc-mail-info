@@ -1,8 +1,10 @@
 /*
  * EP&C Mail Info. Shows what can be read from the selected email with fixed rules, without AI.
  *  - Read-only: calls no Outlook function that changes, moves, sends or deletes anything.
- *  - No Power Automate and no other server. The only file fetched later is the PDF reader (pdf.js), from this same website.
- *  - Attachments are read or opened only after a click, inside this panel. Their contents are not sent anywhere.
+ *  - Works without a server. The PDF reader (pdf.js) comes from this same website.
+ *  - One exception, only after a click on "Check with Claude": this email, the text of its attachments and the found data go to the
+ *    Power Automate flow that the user connected, and from there to a scheduled task of Claude. Files themselves are not sent. The flow address is typed in by the user and is forgotten when the panel closes.
+ *  - Attachments are read or opened only after a click, inside this panel.
  *  - A found value opens its source in this panel. Outlook does not let an add-in with read permission mark the message itself.
  *  - Copilot is not contacted. The panel only offers a question to copy, and checks an answer that the user pastes.
  *  - Register links open only after a click, in the browser. The register then receives the patent number and nothing else.
@@ -11,7 +13,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.5.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.7.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
@@ -645,6 +647,171 @@
     return el("details", { className: "copilot", open: !!mail.answer }, el("summary", { textContent: "Dutch summary by Copilot" }), el("p", { className: "muted", textContent: "Copy the instruction, paste it into Copilot with this email open, and paste the answer below. It is checked at once." }), el("div", { className: "bar" }, ask), box, out);
   }
 
+  /* ---------- Check with Claude, through a flow of the user ---------- */
+
+  var flow = "", MAX_SEND = 60000, WAIT = 125000; // The task accepts 65,536 characters, including the callback address that the flow adds.
+  /** Only an address of Power Automate is accepted, so that an email can never go to another website by mistake. */
+  function flowAddress(text) { try { var u = new URL(String(text).trim()); return u.protocol === "https:" && !u.username && /\.(?:api\.powerplatform\.com|logic\.azure\.com)$/.test(u.hostname) ? u.href : ""; } catch (e) { return ""; } }
+
+  /** What the panel found, numbered, so that Claude can answer per item. */
+  function claims(a) {
+    var out = [], o = a.overview;
+    function put(field, x, value) { if (x && !x.earlier && out.length < 60) { out.push({ id: String(out.length + 1), field: field, value: value || x.value, found_in: x.where || "" }); } }
+    a.ownRefs.forEach(function (x) { put("EP&C ref.", x); }); a.otherRefs.forEach(function (x) { put("Their ref.", x); }); a.numbers.forEach(function (x) { put("Number", x); });
+    a.facts.forEach(function (x) { var f = { "Application number": "Number", "Patent number": "Number" }[x.label] || x.label; if (/^(?:Number|Title|Applicant|Inventor|Filing date|Priority|Grant date)$/.test(f) && !out.some(function (c) { return c.field === f && c.value === x.value; })) { put(f, x); } });
+    if (o.deadline) { put("Deadline", o.deadline.found, o.deadline.shown.replace(" or ", " of ")); }
+    return out;
+  }
+  /** Length as it is sent: a line break or a quotation mark takes two characters. */
+  function sentLength(t) { return JSON.stringify(t).length; }
+  function fit(t, max) { while (sentLength(t) > max) { t = t.slice(0, Math.floor(t.length * Math.min(0.98, max / sentLength(t)))).replace(/[\uD800-\uDBFF]$/, ""); } return t; }
+
+  /** The message for Claude, text only: email, text of attachments, found data. The instruction itself is in the scheduled task. Returns {content, sent, left, cut}. */
+  function buildContent(mail, a, list) {
+    var head = "EMAIL\nSubject: " + mail.subject + "\nFrom: " + person(mail.from) + "\nTo: " + fit((mail.to || []).map(person).join("; "), 1000) + "\nReceived: " + when(mail.received || mail.created) + "\n\n", data = "DATA FOUND BY THE PROGRAM\n" + JSON.stringify(list);
+    var left = [], cut = [], files = mail.read.filter(function (f) { if (!f.text) { left.push(f.name + ": " + f.error); } return f.text; }).map(function (f) { return { name: f.name, text: f.text.replace(/[ \t]+/g, " ").replace(/\s*[\n\f]\s*/g, "\n").trim() }; });
+    mail.attachments.forEach(function (x) { if (!x.inline && !readable(x)) { left.push(x.name + ": this file type is not read"); } });
+    // The email goes first. The attachments share the rest: small ones go whole, long ones are cut.
+    var room = MAX_SEND - 3000 - sentLength(head) - sentLength(data), need = files.reduce(function (n, f) { return n + sentLength(f.text) + sentLength(f.name) + 150; }, 0), body = fit(a.body, Math.max(room - need, Math.floor(room * 0.6))); if (body !== a.body) { cut.push("email"); } room -= sentLength(body);
+    files.slice().sort(function (x, y) { return sentLength(x.text) - sentLength(y.text); }).forEach(function (f, i) {
+      var share = Math.floor(room / (files.length - i)) - 150 - sentLength(f.name), t = share < 400 ? "" : fit(f.text, share);
+      if (!t) { f.text = ""; left.push(f.name + ": no room left"); return; }
+      if (t !== f.text) { cut.push(f.name); } f.text = t; room -= sentLength(t) + sentLength(f.name) + 150;
+    });
+    files = files.filter(function (f) { return f.text; });
+    var content = [{ type: "text", text: head + body }].concat(files.map(function (f) { return { type: "text", text: "ATTACHMENT: " + f.name + "\n\n" + f.text }; }));
+    content.push({ type: "text", text: (left.length ? "Attachments that you do not get: " + fit(left.join("; "), 1500) + "\n\n" : "") + (cut.length ? "Only the first part is included of: " + fit(cut.join("; "), 1000) + "\n\n" : "") + data });
+    return { content: content, sent: files.map(function (f) { return f.name; }), left: left, cut: cut };
+  }
+
+  /** Sends the message. As plain text, because a browser first asks permission for JSON and a flow does not answer that question. */
+  async function askClaude(content) {
+    var stop = new AbortController(), timer = setTimeout(function () { stop.abort(); }, WAIT), r, text, d;
+    try { r = await fetch(flow, { method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify({ action: "CHECK_EMAIL", content: content }), signal: stop.signal, credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" }); text = await r.text(); }
+    catch (e) { throw new Error(stop.signal.aborted ? "No answer within two minutes. Look at the run in Power Automate." : "The flow could not be reached, or its answer was blocked. Check the address and the header Access-Control-Allow-Origin in the Response action."); }
+    finally { clearTimeout(timer); }
+    try { d = JSON.parse(text); } catch (e) { throw new Error(text ? "The flow gave no readable answer (status " + r.status + "). Look at the run in Power Automate." : "The flow gave an empty answer (status " + r.status + "). Claude probably did not answer in time. Look at the run in Power Automate."); }
+    var why = d && d.error && (typeof d.error === "string" ? d.error : d.error.message || "unknown reason");
+    if (why === "No answer from the routine") { throw new Error("Claude did not answer in time, or could not deliver the answer. Look at the last run of the scheduled task in Claude."); }
+    if (why || !r.ok) { throw new Error("The flow reported an error (status " + r.status + ")" + (why ? ": " + String(why).slice(0, 300) : ".")); }
+    try { return cleanAnswer(d); } catch (e) { throw new Error("Claude\u2019s answer does not have the agreed form."); }
+  }
+  /** Takes over only the agreed fields, as text. */
+  function cleanAnswer(d) {
+    function t(v) { return typeof v === "string" ? v.trim().slice(0, 2000) : ""; } if (!d || !Array.isArray(d.items)) { throw new Error("form"); }
+    return { samenvatting: t(d.samenvatting), document: t(d.document), gevraagd: t(d.gevraagd), let_op: t(d.let_op), unread: Array.isArray(d.unread) ? d.unread.map(t).filter(Boolean) : [],
+      items: d.items.slice(0, 200).map(function (x) { return { id: t(x.id), field: t(x.field), verdict: t(x.verdict), value: t(x.value), quote: t(x.quote), source: t(x.source), reason: t(x.reason) }; }).filter(function (x) { return x.value && /^(?:confirmed|corrected|not_supported|added)$/.test(x.verdict); }) };
+  }
+
+  /** Looks up a quote. Returns {state: found or missing, open}. Claude's own word is never enough. */
+  function lookUp(quote, source, mail, a) {
+    function tight(t) { return bare(t).replace(/ /g, ""); }
+    var key = tight(quote), head = "Subject: " + (mail.subject || "") + "\n\n", texts = [{ name: "email", text: head + a.body }].concat(mail.read.filter(function (f) { return f.text; }).map(function (f) { return { name: f.name, text: f.text, file: f }; }));
+    if (key.length < 4) { return { state: "missing" }; }
+    texts.sort(function (x, y) { return (y.name === source ? 1 : 0) - (x.name === source ? 1 : 0); });
+    for (var i = 0; i < texts.length; i++) {
+      var x = texts[i]; if (tight(x.text).indexOf(key) < 0) { continue; }
+      // Line breaks and spaces may differ between the file and the quote.
+      var parts = quote.split(/\s+/).filter(Boolean).map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }), m = new RegExp(parts.join("\\s+")).exec(x.text);
+      return { state: "found", where: x.name, open: (function (x, at, n) { return function () { if (x.file) { showFile(x.file, at, n); } else { showText("Email", x.text, at, n); } }; })(x, m ? m.index : 0, m ? m[0].length : 0) };
+    }
+    return { state: "missing" };
+  }
+  /** Is the value itself in the quote? Dates and patent numbers may be written in another form. */
+  function inQuote(value, quote) {
+    if (bare(quote).replace(/ /g, "").indexOf(bare(value).replace(/ /g, "")) >= 0) { return true; }
+    function dates(t) { var o = {}; findDates(t).forEach(function (d) { var m = /^Unclear: (.*) or (.*)$/.exec(d.note || ""); (m ? [m[1], m[2]] : [d.value]).forEach(function (v) { o[v] = true; }); }); return o; }
+    var have = dates(quote), want = value.match(/\d\d-\d\d-\d{4}/g); if (want) { return want.every(function (v) { return have[v]; }); }
+    var n = Numbers.find(value)[0]; return !!n && Numbers.find(quote).some(function (q) { return q.std.replace(/ ?[ABC]\d?$/, "") === n.std.replace(/ ?[ABC]\d?$/, ""); });
+  }
+  /** The same value in another form, such as March 4, 2024 and 04-03-2024. */
+  function sameValue(value, old) {
+    if (bare(value).replace(/ /g, "") === bare(old).replace(/ /g, "")) { return true; }
+    var d = findDates(old), n = Numbers.find(value), o = Numbers.find(old);
+    if (d.length === 1 && !d[0].note && d[0].raw === old.trim()) { return d[0].value === value; }
+    return n.length === 1 && o.length === 1 && n[0].std === o[0].std;
+  }
+  /** Was this only found in files, or in a cut email, that Claude did not get completely? */
+  function notSent(where, part) {
+    var rest = where.replace(/, p\. \d+/g, ""); part.forEach(function (n) { rest = rest.split("in " + n).join(""); }); if (part.indexOf("email") >= 0) { rest = rest.replace(/forwarded email|earlier email|message/g, ""); }
+    return rest !== where && !/[a-z]/i.test(rest.replace(/\band\b/g, ""));
+  }
+  /** Joins Claude's items with the panel's own list and with the local check of every quote. */
+  function review(answer, list, mail, a, part) {
+    var seen = {}, rows = [];
+    answer.items.forEach(function (x) {
+      var own = list.filter(function (c) { return c.id === x.id; })[0] || (x.verdict === "added" && list.filter(function (c) { return c.field === x.field && !seen[c.id] && !answer.items.some(function (y) { return y.id === c.id; }) && sameValue(x.value, c.value); })[0]), id = own && own.id, r = { field: own ? own.field : x.field, old: own ? own.value : "", value: x.value, verdict: own ? (x.verdict === "added" ? "confirmed" : x.verdict) : "added", quote: x.quote, reason: x.reason, proof: null, warn: "" };
+      if (own) { if (seen[id]) { return; } seen[id] = true;
+        // Claude's word is not enough: a changed value is a correction, another way of writing is not.
+        if (r.verdict !== "not_supported") { r.verdict = sameValue(x.value, own.value) ? "confirmed" : "corrected"; } }
+      // Claude cannot judge data from a part that it did not get.
+      if (own && r.verdict === "not_supported" && notSent(own.found_in, part)) { r.verdict = "skipped"; r.reason = ""; r.value = own.value; r.warn = "from a part that was not sent"; rows.push(r); return; }
+      // "Not supported" means that there is nothing to quote.
+      if (r.verdict !== "not_supported") {
+        r.proof = lookUp(x.quote, x.source, mail, a);
+        r.warn = r.proof.state === "missing" ? "quote not found" : !inQuote(x.value, x.quote) ? "value is not in the quote" : "";
+      }
+      rows.push(r);
+    });
+    list.forEach(function (c) { if (!seen[c.id]) { rows.push({ field: c.field, old: c.value, value: c.value, verdict: "skipped", quote: "", reason: "", proof: null, warn: "not checked by Claude" }); } });
+    return rows;
+  }
+  function claudeText(mail, a, answer, rows) {
+    var ref = rows.filter(function (r) { return r.field === "EP&C ref." && r.verdict !== "not_supported"; }).map(function (r) { return r.value; }), out = [];
+    if (ref.length) { out.push(ref.join(", ")); } out.push(answer.samenvatting); if (answer.document) { out.push("Document: " + answer.document); } if (answer.gevraagd) { out.push("Gevraagd: " + answer.gevraagd); }
+    var DUTCH = { "Their ref.": "Ref. afzender", Number: "Nummer", Title: "Titel", Applicant: "Aanvrager", Inventor: "Uitvinder", "Filing date": "Indieningsdatum", Priority: "Prioriteit", "Grant date": "Verleningsdatum", Deadline: "Termijn", Costs: "Kosten" }, data = rows.filter(function (r) { return DUTCH[r.field] && r.verdict !== "not_supported"; });
+    function mark(r) { return r.warn ? " [controleren]" : ""; }
+    data.filter(function (r) { return r.field === "Deadline"; }).forEach(function (r) { out.push("Termijn: " + r.value + (r.reason ? ", " + r.reason : "") + mark(r)); if (r.quote) { out.push("Bron termijn: \u201c" + r.quote + "\u201d"); } });
+    data = data.filter(function (r) { return r.field !== "Deadline"; }); if (data.length) { out.push("Gegevens:"); data.forEach(function (r) { out.push("- " + DUTCH[r.field] + ": " + r.value + mark(r)); }); }
+    if (answer.let_op) { out.push("Let op: " + answer.let_op); } return out.join("\n");
+  }
+
+  function claudeSection(item, mail, a, mySeq) {
+    var box = el("details", { className: "claude", open: !!(mail.claude || mail.claudeError) }, el("summary", { textContent: "Check with Claude" })), body = el("div"), status = el("div", { role: "status" });
+    async function run(button) {
+      button.disabled = true; mail.claudeError = "";
+      function tell(t) { status.replaceChildren(el("p", { className: "muted", textContent: t })); }
+      try {
+        // The same reading rules as the button "Read attachments": claims, descriptions, drawings and cited patents stay out.
+        if (!mail.read.length && mail.attachments.some(readable) && supports("1.8")) { var got = await readAttachments(item, mail, tell, function () { return mySeq === seq; }); if (mySeq !== seq) { return; } mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); a = analyse(mail); }
+        var list = claims(a), msg = buildContent(mail, a, list); tell("Claude is reading the email" + (msg.sent.length ? " and " + msg.sent.length + " attachment(s)" : "") + ". This usually takes less than a minute, at most two.");
+        var from = Date.now(), answer = await askClaude(msg.content); if (mySeq !== seq) { return; }
+        mail.claude = { answer: answer, list: list, left: msg.left, cut: msg.cut, part: msg.cut.concat(mail.read.map(function (f) { return f.name; }).filter(function (n) { return msg.sent.indexOf(n) < 0; })), sent: msg.sent, time: Math.round((Date.now() - from) / 1000) };
+      } catch (e) { if (mySeq !== seq) { return; } mail.claudeError = String(e.message || e); }
+      render(item, mail, mySeq);
+    }
+    function connect() {
+      var field = el("input", { type: "password", autocomplete: "off", placeholder: "https://\u2026api.powerplatform.com/\u2026", "aria-label": "Address of your flow" }), ok = el("button", { type: "button", textContent: "Connect" }), wrong = el("p", { className: "muted" });
+      ok.onclick = function () { flow = flowAddress(field.value); if (flow) { draw(); } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
+      body.replaceChildren(el("p", { className: "muted", textContent: "Not connected. Paste the address of your flow. It is kept only until this panel closes." }), field, el("div", { className: "bar" }, ok), wrong);
+    }
+    function draw() {
+      if (!flow) { connect(); return; }
+      var count = mail.attachments.filter(readable).filter(function (x) { try { skipped(x.name); return true; } catch (e) { return false; } }).length, go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check this email" }), off = el("button", { type: "button", textContent: "Disconnect" });
+      go.onclick = function () { run(go); }; off.onclick = function () { flow = ""; draw(); };
+      body.replaceChildren(el("p", { className: "muted", textContent: "Sends this email" + (count ? ", the text of " + count + " attachment(s)" : "") + " and the found data to Claude through your flow. Nothing is sent before you click." }), el("div", { className: "bar" }, go, off));
+      if (mail.claudeError) { status.replaceChildren(el("div", { className: "notice", textContent: mail.claudeError })); } else if (mail.claude) { show(); }
+    }
+    function show() {
+      var c = mail.claude, rows = review(c.answer, c.list, mail, a, c.part), dl = el("dl", { className: "meta" }), NAMES = { corrected: ["corrected", "near"], added: ["added", "ok"], not_supported: ["not supported", "bad"], skipped: ["", ""] };
+      [["Samenvatting", c.answer.samenvatting], ["Document", c.answer.document], ["Gevraagd", c.answer.gevraagd], ["Let op", c.answer.let_op]].forEach(function (x) { if (x[1]) { dl.append(el("dt", { textContent: x[0] }), el("dd", { className: x[0] === "Let op" ? "strong" : "", textContent: x[1] })); } });
+      function line(r) {
+        var changed = r.verdict === "corrected" && r.old !== r.value, t = NAMES[r.verdict];
+        return el("li", {}, el("span", { className: "muted", textContent: r.field + ": " }), changed ? el("s", { className: "muted", textContent: r.old }) : null, changed ? " " : null, valueNode(r.value, r.proof && r.proof.open), r.verdict === "not_supported" ? null : badge(r.value), t && t[0] ? tag(t[0], t[1]) : null, r.warn ? tag(r.warn, r.verdict === "skipped" ? "warn" : "bad") : null, r.reason ? el("span", { className: "context", textContent: r.reason }) : null, r.quote && r.verdict !== "confirmed" ? el("span", { className: "context", textContent: "\u201c" + r.quote + "\u201d" }) : null);
+      }
+      // A deadline always stays in view. Other confirmed data without a problem is one line.
+      var look = rows.filter(function (r) { return r.verdict !== "confirmed" || r.warn || r.field === "Deadline"; }), fine = rows.filter(function (r) { return look.indexOf(r) < 0; }), order = ["corrected", "added", "confirmed", "not_supported", "skipped"], ul = el("ul"), rest = el("ul");
+      look.sort(function (x, y) { return order.indexOf(x.verdict) - order.indexOf(y.verdict); }).forEach(function (r) { ul.append(line(r)); }); fine.forEach(function (r) { rest.append(line(r)); });
+      var take = el("button", { type: "button", textContent: "Copy result" }); take.onclick = function () { copy(claudeText(mail, a, c.answer, rows), take); };
+      var left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": Claude could not read it"; }));
+      status.replaceChildren(dl, ul); if (fine.length) { status.append(el("details", {}, el("summary", { textContent: fine.length + " confirmed" }), rest)); }
+      if (left.length) { status.append(el("p", { className: "muted", textContent: "Not read: " + left.join("; ") })); }
+      if (c.cut.length) { status.append(el("p", { className: "muted", textContent: "Only the first part was sent: " + c.cut.join("; ") })); }
+      status.append(el("p", { className: "muted", textContent: "Written by Claude in " + c.time + " s. Every quote was looked up here in the email. The info box above is not changed." }), el("div", { className: "bar" }, take));
+    }
+    box.append(body, status); draw(); return box;
+  }
+
   /* ---------- Source view: the email text or the file, with the value marked ---------- */
 
   var viewer = null;
@@ -796,7 +963,7 @@
     section("Other references", refs.map(shown), more); section("Patent numbers", nums.map(shown), more); section("Dates", dates.map(shown), more); section("Periods, not calculated", a.periods.map(shown), more); section("Case data", facts.map(shown), more);
     section("Publications in files", a.publications.map(function (x) { var li = shown(x); var n = Numbers.find(x.value)[0], e = n && n.links.filter(function (l) { return l.id === "esp"; })[0]; li.insertBefore(el("a", { href: e ? e.url : "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }));
     section("Attachments", files.map(function (f) { return attachmentRow(item, f, mail, mySeq); }));
-    app.append(more, copilotSection(mail, a), el("p", { className: "muted", textContent: "Found with fixed rules, without AI. Click a value to see where it was found. Version " + VERSION + ", read-only." }));
+    app.append(claudeSection(item, mail, a, mySeq), more, copilotSection(mail, a), el("p", { className: "muted", textContent: "Found with fixed rules, without AI. Click a value to see where it was found. Version " + VERSION + ", read-only." }));
   }
 
   async function update() {
@@ -822,6 +989,6 @@
     setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there."); } }, START_LIMIT);
     Office.onReady().then(begin);
   }
-  window.EPCMailInfo = { analyse: analyse, listZip: listZip, checkAnswer: checkAnswer, question: question, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
+  window.EPCMailInfo = { analyse: analyse, listZip: listZip, checkAnswer: checkAnswer, question: question, claims: claims, buildContent: buildContent, review: review, notSent: notSent, flowAddress: flowAddress, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
   start();
 })();
