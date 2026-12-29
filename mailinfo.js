@@ -5,13 +5,76 @@
  *  - Attachments are read or opened only after a click, inside this panel. Their contents are not sent anywhere.
  *  - A found value opens its source in this panel. Outlook does not let an add-in with read permission mark the message itself.
  *  - Copilot is not contacted. The panel only offers a question to copy, and checks an answer that the user pastes.
+ *  - Register links open only after a click, in the browser. The register then receives the patent number and nothing else.
  *  - Nothing is stored. Everything disappears when another email is selected.
  *  - References, numbers and dates are found with fixed patterns. They are candidates, not conclusions. Deadlines are never calculated.
  */
 (function () {
   "use strict";
-  var VERSION = "1.3.4", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.4.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
+
+  /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
+
+  var Numbers = (function () {
+  function b64(x) { return btoa(x); }
+  function digits(s) { return s.replace(/\D/g, ""); }
+  function year(y) { return y.length === 4 ? y : (+y >= 78 ? "19" : "20") + y; }
+  /** Check digit of an EP application number: weights 1 and 2 in turn, add the digits, fill up to ten. */
+  function epCheck(n8) { var sum = 0; n8.split("").forEach(function (d, i) { var p = +d * (i % 2 ? 2 : 1); sum += p > 9 ? p - 9 : p; }); return String((10 - sum % 10) % 10); }
+
+  var ESPACENET = "https://worldwide.espacenet.com/patent/search?q=", REGISTER = "https://register.epo.org/", SCOPE = "https://patentscope.wipo.int/search/en/", NL = "https://mijnoctrooi.rvo.nl/fo-eregister-view/search#/query/";
+  function q(s) { return encodeURIComponent(s); }
+  function link(id, name, url, form, state) { return { id: id, name: name, url: url, form: form, state: state }; }
+  var TEST = "to test", SEEN = "tested";
+  // The type must be in the link: the same seven digits can be a Dutch patent and a completely different European patent.
+  // The register lists some European patents as 2000002 and others as EP2077306, so the link asks for both.
+  function nlLink(n, type) { var ep = type === "EPV"; return link("nl", "NL register", NL + b64("(nummer:(" + n + (ep ? " OR EP" + n : "") + ") AND (rechtsoort:" + type + " )) AND patentRecordSeq:1"), n + " (" + (ep ? "European patent" : "Dutch patent") + ")", SEEN); }
+
+  var KINDS = [
+    { kind: "PCT application", re: /\bPCT\s?[\/-]\s?([A-Z]{2})\s?(\d{4}|\d{2})\s?[\/-]\s?(\d{5,6})\b/g, make: function (m) {
+      var y = year(m[2]), serial = m[3].length === 6 && m[3][0] === "0" ? m[3].slice(1) : m[3], six = ("000000" + m[3]).slice(-6), epo = "WO" + y + m[1] + serial, std = "PCT/" + m[1] + y + "/" + six;
+      return { std: std, notes: ["Only found once the application has been published."].concat(serial.length === 6 ? ["Six-digit serial that does not start with 0: the EPO form still has to be tested."] : []), api: { "EPO OPS, register": "application/epodoc/" + epo },
+        links: [link("reg", "EP Register", REGISTER + "smartSearch?searchMode=smart&query=" + q("ap=" + epo), "ap=" + epo, TEST), link("scope", "Patentscope", SCOPE + "detail.jsf?docId=" + q(std), std, TEST), link("esp", "Espacenet", ESPACENET + q("ap=" + epo), "ap=" + epo, TEST)] }; } },
+    { kind: "WO publication", re: /\bWO[\s-]?(?:[AB]\d?[\s-])?(\d{4}|\d{2})\s?[\/ ]?\s?(\d{5,6})(?!\d)(?:\s?\(?([AB]\d)\b\)?)?/g, make: function (m) {
+      if (m[1].length === 4 && !/^(?:19|20)/.test(m[1])) { return null; }
+      var y = year(m[1]), six = ("000000" + m[2]).slice(-6), std = "WO" + y + six, old = +y < 2004, esp = (old ? "WO" + y.slice(2) + (+y < 2002 ? six.slice(1) : m[2]) : std) + (m[3] || "");
+      return { std: "WO " + y + "/" + six + (m[3] ? " " + m[3] : ""), notes: old ? ["Before 2004: Espacenet uses the short year, Patentscope and the EP Register the full year."] : [], api: { "EPO OPS, register": "publication/epodoc/" + std },
+        links: [link("scope", "Patentscope", SCOPE + "detail.jsf?docId=" + std, std, TEST), link("reg", "EP Register", REGISTER + "smartSearch?searchMode=smart&query=" + q("pn=" + std), "pn=" + std, TEST), link("esp", "Espacenet", ESPACENET + q("pn=" + esp), "pn=" + esp, TEST)] }; } },
+    { kind: "EP application", re: /\b(?:EPA?\s?)?(\d{2})\s?(\d{3})\s?(\d{3})\.(\d)\b|\bEP\s?(\d{2})\s?(\d{3})\s?(\d{3})(?!\d|\.\d)/g, make: function (m) {
+      var given = m[4] !== undefined, n = given ? m[1] + m[2] + m[3] : m[5] + m[6] + m[7], right = epCheck(n), ok = !given || right === m[4]; m[4] = given ? m[4] : right;
+      return { std: "EP" + n + "." + m[4], shown: given ? "" : "EP" + n, bad: ok ? "" : "The check digit should be " + right + ". Probably a typing error, so no link is offered.", notes: ok ? [given ? "Check digit is right." : "Written without a check digit. It should be ." + right + ".", "Only public after publication. Before that, MyEPO is the source for EP&C\u2019s own cases."] : [], api: ok ? { "EPO OPS, register": "application/epodoc/EP" + n } : {},
+        links: ok ? [link("reg", "EP Register", REGISTER + "application?number=EP" + n, "EP" + n, TEST), link("esp", "Espacenet", ESPACENET + q("ap=EP" + n), "ap=EP" + n, TEST)] : [] }; } },
+    { kind: "EP publication", re: /\bEP[\s-]?(?:[AB]\d?[\s-])?(\d)[\s.,]?(\d{3})[\s.,]?(\d{3})(?!\d|\.\d)(?:\s?\(?([AB]\d)\b\)?)?/g, make: function (m) {
+      var n = m[1] + m[2] + m[3], app = /^A/.test(m[4] || ""), granted = /^B/.test(m[4] || "");
+      return { std: "EP" + n + (m[4] || ""), notes: app ? ["No NL link: the NL register only holds granted European patents."] : granted ? [] : ["The NL register finds this only if the patent was granted for the Netherlands."], api: { "EPO OPS, register": "publication/epodoc/EP" + n },
+        links: [link("reg", "EP Register", REGISTER + "smartSearch?searchMode=smart&query=" + q("pn=EP" + n), "pn=EP" + n, TEST), link("esp", "Espacenet", ESPACENET + q("pn=EP" + n + (m[4] || "")), "pn=EP" + n + (m[4] || ""), TEST)].concat(app ? [] : [nlLink(n, "EPV")]) }; } },
+    { kind: "NL application or patent", re: /\bNL[\s-]?(?:OA[\s-]?)?(\d)[\s.]?(\d{3})[\s.]?(\d{3})(?:\s?([ABC]\d?))?\b/g, make: function (m) {
+      var n = m[1] + m[2] + m[3];
+      return { std: "NL" + n + (m[4] || ""), notes: [+n >= 7000000 ? "Filed before 1995: the patent then got its own, shorter number. The register finds it by this application number." : "Application and patent have the same number in the Netherlands."], api: { "EPO OPS, legal events (not the NL register)": "legal/publication/epodoc/NL" + n }, links: [nlLink(n, "NP"), link("esp", "Espacenet", ESPACENET + q("pn=NL" + n + (m[4] || "")), "pn=NL" + n + (m[4] || ""), TEST)] }; } },
+    { kind: "US publication", re: /\bUS[\s-]?(20\d{2})(?:[\s\/-]?(\d{7})(?:\s?(A\d))?|(\d{6})(A\d))\b/g, make: function (m) {
+      var seven = m[2] || "0" + m[4], short = m[1] + seven.replace(/^0/, ""), k = m[3] || m[5] || "";
+      return { std: "US " + m[1] + "/" + seven + (k ? " " + k : ""), notes: ["Espacenet leaves out the first zero of the serial number."], api: {}, links: [link("esp", "Espacenet", ESPACENET + q("pn=US" + short + k), "pn=US" + short + k, TEST)] }; } },
+    { kind: "US patent", re: /\bUS[\s-]?(\d{1,2}[,.]\d{3}[,.]\d{3}|\d{7,8})(?:\s?([ABE]\d?))?\b/g, make: function (m) { var n = "US" + digits(m[1]) + (m[2] || ""); return { std: n, notes: [], api: {}, links: [link("esp", "Espacenet", ESPACENET + q("pn=" + n), "pn=" + n, TEST)] }; } }
+  ];
+
+  /** Every number once, in the order of the text. A piece of text belongs to one number only. */
+  function find(source) {
+    // Lower case counts only when letters and digits are written together, so that ordinary words are left alone. The length stays the same.
+    var text = source.replace(/\bpct\s?[\/-]\s?[a-z]{2}(?=\s?\d)|\b(?:ep|wo|nl|us)-?(?=\d)|\d[abc]\d?\b/gi, function (x) { return x.toUpperCase(); }).replace(/\u00a0/g, " ");
+    var out = [], taken = [], seen = {};
+    KINDS.forEach(function (k) {
+      var m; k.re.lastIndex = 0;
+      while ((m = k.re.exec(text))) {
+        var a = m.index, b = a + m[0].length; if (taken.some(function (t) { return a < t[1] && b > t[0]; })) { continue; }
+        var r = k.make(m); if (!r) { continue; } taken.push([a, b]); r.kind = k.kind; r.raw = source.slice(a, b); r.at = a;
+        if (!seen[r.kind + r.std]) { seen[r.kind + r.std] = r; r.also = []; out.push(r); } else if (seen[r.kind + r.std].raw !== r.raw) { seen[r.kind + r.std].also.push(r.raw); }
+      }
+    });
+    return out.sort(function (x, y) { return x.at - y.at; });
+  }
+  return { find: find };
+  })();
 
   /* ---------- Finding things in text (no Outlook needed) ---------- */
 
@@ -118,9 +181,15 @@
     });
   }
   function findNumbers(text) {
-    var defs = [["PCT application", /\bPCT\/[A-Z]{2}\s?\d{2,4}\/\d{5,6}\b/g], ["WO publication", /\bWO\s?(?:\d{2,4}[\/ ]\d{5,6}|(?:19|20)\d{8})(?:\s?A\d)?\b/g], ["EP application", /\b(?:EPA?\s?)?\d{2}\s?\d{3}\s?\d{3}\.\d\b/g], ["National application", /\b[A-Z]{2}\/[a-zA-Z]\/\d{4}\/\d{6}\b|\b[A-Z]{2}\d{4}-\d{6}\b/g],
-      ["EP publication", /\bEP\s?\d(?:\s?\d{3}){2}(?:\s?[AB]\d)?\b(?!\.\d)/g], ["US application", /\b\d{2}\/\d{3},?\d{3}\b/g], ["US publication", /\bUS[ -]?20\d{2}[\/ -]?\d{7}(?:\s?A\d)?\b/g], ["US patent", /\bUS[ -]?(?:\d{1,2},\d{3},\d{3}|\d{7,8})(?:\s?[ABE]\d?)?\b/g]];
-    return defs.reduce(function (acc, d) { return acc.concat(all(d[1], text, function (m) { return { value: m[0].replace(/\s+/g, " "), key: m[0].toUpperCase().replace(/[\s,]/g, "").replace(/^EPA?(?=\d{8}\.)/, ""), label: d[0], context: around(text, m) }; })); }, []);
+    var known = Numbers.find(text).map(function (r) {
+      var value = r.bad ? r.raw.replace(/\s+/g, " ") : r.shown || r.std;
+      return { value: value, key: r.std.toUpperCase().replace(/\s/g, ""), label: r.kind, warn: r.bad ? r.bad.replace(/ Probably.*/, "") : "", links: r.links, at: r.at, raw: r.raw, context: around(text, { index: r.at, 0: r.raw }) };
+    }), taken = known.map(function (x) { return [x.at, x.at + x.raw.length]; });
+    // Without a register link: national and US application numbers.
+    var rest = [["National application", /\b[A-Z]{2}\/[a-zA-Z]\/\d{4}\/\d{6}\b|\b[A-Z]{2}\d{4}-\d{6}\b/g], ["US application", /\b\d{2}\/\d{3},?\d{3}\b/g]].reduce(function (acc, d) {
+      return acc.concat(all(d[1], text, function (m) { return taken.some(function (t) { return m.index < t[1] && m.index + m[0].length > t[0]; }) ? null : { value: m[0], label: d[0], context: around(text, m) }; }));
+    }, []);
+    return known.concat(rest).sort(function (x, y) { return x.at - y.at; });
   }
   function findDates(text) {
     var out = [];
@@ -292,7 +361,7 @@
     asks.forEach(function (x) { Object.assign(x, locate(x.value)); }); if (post) { post.fields.forEach(function (f) { f.hit = locate(f.value); }); }
     // A file about another case than the email is worth a look.
     var named = ownRefs.some(function (r) { return !r.file && !r.earlier; }); ownRefs.forEach(function (r) { r.warn = named && r.file ? "not named in the email" : ""; });
-    return { ownRefs: ownRefs, otherRefs: collect(everything, findOtherRefs), numbers: collect(everything, findNumbers).filter(function (n) { return !n.file || /application/.test(n.label); }),
+    return { ownRefs: ownRefs, otherRefs: collect(everything, findOtherRefs), numbers: collect(everything, findNumbers).filter(function (n) { return !n.file || /^(?:PCT|EP|US|National) application$/.test(n.label); }),
       dates: dates, topics: collect(src, findTopics), asks: asks, forwarded: sp.forwarded, post: post, facts: collect(spoken.concat(files), findLabelled), periods: collect(spoken.concat(files), findPeriods).slice(0, 12),
       publications: collect(files, findPublications).slice(0, 60), overview: overview(mail, sp, asks, post, dates), body: body, locate: locate, missing: !!mail.bodyError };
   }
@@ -473,7 +542,11 @@
   function size(n) { return typeof n !== "number" ? "" : n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB"; }
   function when(d) { return d ? show(d.getDate(), d.getMonth() + 1, d.getFullYear()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) : ""; }
   function person(p) { return p.displayName && p.displayName !== p.emailAddress ? p.displayName + " <" + p.emailAddress + ">" : p.emailAddress || ""; }
-  function found(x, open) { return el("li", {}, valueNode(x.value, open), /^(?:Unclear|Year)/.test(x.note || "") ? null : badge(x.value), x.near ? tag("near \u201c" + x.near + "\u201d", "near") : null, x.label ? tag(x.label) : null, x.note || x.warn ? tag(x.note || x.warn, "warn") : null, tag(x.where), x.context && x.where !== "subject" && x.context !== x.value ? el("span", { className: "context", textContent: x.context }) : null); }
+  function registerLinks(x) {
+    if (!x || !x.links || !x.links.length) { return null; }
+    var s = el("span", { className: "links" }); x.links.forEach(function (l) { s.append(el("a", { href: l.url, target: "_blank", rel: "noreferrer noopener", textContent: l.name, title: "Open " + x.value + " in the browser. Only finds published cases." })); }); return s;
+  }
+  function found(x, open) { return el("li", {}, valueNode(x.value, open), /^(?:Unclear|Year)/.test(x.note || "") ? null : badge(x.value), x.near ? tag("near \u201c" + x.near + "\u201d", "near") : null, x.label ? tag(x.label) : null, x.note || x.warn ? tag(x.note || x.warn, "warn") : null, tag(x.where), registerLinks(x), x.context && x.where !== "subject" && x.context !== x.value ? el("span", { className: "context", textContent: x.context }) : null); }
 
   function copilotSection(mail, a) {
     var ask = el("button", { type: "button", textContent: "Copy instruction for Copilot" }), box = el("textarea", { rows: 4, placeholder: "Paste Copilot\u2019s answer here", "aria-label": "Copilot\u2019s answer" }), check = el("button", { type: "button", textContent: "Check the answer" }), out = el("ul");
@@ -484,7 +557,7 @@
       if (!rows.length) { out.append(el("li", { textContent: "No known lines found. Use the copied instruction so that the answer has the right form." })); return; }
       rows.forEach(function (r) { out.append(el("li", {}, el("span", { className: "muted", textContent: r.field + ": " }), el("span", { className: "value", textContent: r.value }), r.status === "none" ? null : badge(r.value), tag(labels[r.status][0], labels[r.status][1]))); });
     };
-    return el("details", {}, el("summary", { textContent: "Dutch summary by Copilot" }), el("p", { className: "muted", textContent: "1. Copy the instruction and paste it into Copilot, with this email open. 2. Paste Copilot\u2019s answer here. The panel checks the references and the deadline against the email." }), el("div", { className: "bar" }, ask), box, el("div", { className: "bar" }, check), out);
+    return el("details", { className: "copilot" }, el("summary", { textContent: "Dutch summary by Copilot" }), el("p", { className: "muted", textContent: "1. Copy the instruction and paste it into Copilot, with this email open. 2. Paste Copilot\u2019s answer here. The panel checks the references and the deadline against the email." }), el("div", { className: "bar" }, ask), box, el("div", { className: "bar" }, check), out);
   }
 
   /* ---------- Source view: the email text or the file, with the value marked ---------- */
@@ -557,19 +630,26 @@
   /** True when nothing ties the email to a case. A hint only, because a sender can forget the reference. */
   function noCase(a) { return !a.missing && !a.post && !a.overview.deadline && !a.ownRefs.length && !a.otherRefs.length && !a.numbers.some(function (n) { return /application/.test(n.label); }); }
 
-  /** The rows at the top, also used by Copy all: [label, value, explanation, class, false when there is nothing sure to copy, source]. */
+  /** The info box, also used by Copy all: [label, value, explanation, class, false when there is nothing sure to copy, source, true when it belongs under "More"]. */
   function glanceRows(a) {
     var o = a.overview, rows = [], loose = noCase(a);
     if (loose) { rows.push(["Case", "", "no reference or deadline found, probably not about a specific case"]); }
-    function refs(label, list) { var now = list.filter(function (x) { return !x.earlier && !x.warn && !/^after/.test(x.label || ""); }).slice(0, 3); if (!now.length) { rows.push([label, "", "not found"]); } now.forEach(function (x, i) { x.top = true; rows.push([i ? "" : label, x.value, x.where === "subject" ? "" : x.where, "", true, x]); }); }
-    if (!loose) { refs("EP&C ref.", a.ownRefs); }
-    if (!loose && (o.kind !== "Outgoing email" || a.otherRefs.length)) { refs(o.kind === "Outgoing email" ? "Other ref." : "Their ref.", a.otherRefs); }
+    function put(label, x, i) { x.top = true; rows.push([i ? "" : label, x.value, x.where === "subject" || x.where === "message" ? "" : x.file ? "from an attachment" : x.where, "", true, x]); }
+    function refs(label, list, must) { var now = list.filter(function (x) { return !x.earlier && !x.warn && !/^after/.test(x.label || ""); }).slice(0, 3); if (!now.length && must) { rows.push([label, "", "not found"]); } now.forEach(function (x, i) { put(label, x, i); }); }
+    if (!loose) {
+      refs("EP&C ref.", a.ownRefs, true); refs(o.kind === "Outgoing email" ? "Other ref." : "Their ref.", a.otherRefs);
+      // The first two case numbers in the email itself. Cited patents and numbers from files stay in the list below.
+      a.numbers.filter(function (n) { return !n.earlier && !n.file && !n.warn && !/^US (?:patent|publication)$/.test(n.label); }).slice(0, 2).forEach(function (x, i) { put("Number", x, i); });
+      ["Title", "Applicant", "Filing date"].forEach(function (l) { var x = a.facts.filter(function (f) { return f.label === l; })[0]; if (x) { put(l, x, 0); } });
+    }
     if (a.post) { a.post.fields.forEach(function (f) { rows.push([f.label, f.value, "", "", true, f.hit]); }); }
-    if (o.forward) { rows.push(["Forwarded", "", o.forward]); }
-    var said = /\u201c(.+?)\u201d/.exec(o.why); rows.push(["Kind", o.kind, o.why, "", false, said ? a.locate(said[1]) : null]); if (o.category) { rows.push(["Category", o.category, ""]); }
-    if (a.topics.length) { rows.push(["About", "", a.topics.map(function (t) { return t.value; }).join(", ")]); }
-    if (o.kind !== "Outgoing email") { rows.push(["Reply asked", "", a.missing ? "unknown, the text is missing" : o.reply, /^(?:Yes|Check)/.test(o.reply) ? "strong" : ""]); }
     if (!loose) { rows.push(o.deadline ? ["Deadline", o.deadline.shown, o.urgency + ". " + deadlineText(o.deadline), /^(?:Urgent|Due|Check)/.test(o.urgency) ? "hot" : "", !o.deadline.unclear, o.deadline.found] : ["Deadline", "", a.missing ? "unknown, the text is missing" : "no date found next to a deadline word"]); }
+    if (o.kind !== "Outgoing email") { rows.push(["Reply asked", "", a.missing ? "unknown, the text is missing" : o.reply, /^(?:Yes|Check)/.test(o.reply) ? "strong" : ""]); }
+    var said = /\u201c(.+?)\u201d/.exec(o.why); rows.push(["Kind", o.kind, "", "", false, said ? a.locate(said[1]) : null]);
+    rows.push(["Why", "", o.why, "", false, null, true]);
+    if (o.forward) { rows.push(["Forwarded", "", o.forward, "", false, null, true]); }
+    if (o.category) { rows.push(["Category", o.category, "", "", true, null, true]); }
+    if (a.topics.length) { rows.push(["About", "", a.topics.map(function (t) { return t.value; }).join(", "), "", false, null, true]); }
     return rows;
   }
 
@@ -577,7 +657,7 @@
     function list(t, rows) { return rows.length ? [t + ":"].concat(rows.map(function (x) { return "  " + (x.label ? x.label + ": " : "") + x.value + (x.note || x.warn ? " [" + (x.note || x.warn) + "]" : "") + (x.where ? " (" + x.where + ")" : "") + (x.near ? ": " + x.context : ""); })) : []; }
     return (mail.bodyError ? ["INCOMPLETE: Outlook did not supply the text of this email"] : []).concat(["Subject: " + mail.subject, "From: " + person(mail.from), (mail.received ? "Received: " : "Created: ") + when(mail.received || mail.created)])
       .concat(glanceRows(a).map(function (r) { return (r[0] ? r[0] + ": " : "  ") + [r[1], r[2]].filter(Boolean).join(", "); }))
-      .concat(list("Requests", a.asks), list("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; })), list("Patent numbers", a.numbers), list("Dates, not checked", a.dates), list("Periods, not calculated", a.periods), list("Case data", a.facts), list("Publications in files", a.publications),
+      .concat(list("Requests", a.asks), list("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; })), list("Patent numbers", a.numbers.filter(function (x) { return !x.top; })), list("Dates, not checked", a.dates), list("Periods, not calculated", a.periods), list("Case data", a.facts.filter(function (x) { return !x.top; })), list("Publications in files", a.publications),
         list("Attachments", mail.attachments.filter(function (x) { return !x.inline; }).map(function (x) { return { value: x.name }; }))).join("\n");
   }
 
@@ -612,19 +692,26 @@
       };
       bar.append(read);
     }
-    rows.forEach(function (r) { dl.append(el("dt", { textContent: r[0] }), el("dd", { className: r[3] || "" }, r[1] ? valueNode(r[1], sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null, r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null)); });
+    var info = el("dl", { className: "meta" });
+    rows.forEach(function (r) { (r[6] ? info : dl).append(el("dt", { textContent: r[0] }), el("dd", { className: r[3] || "" }, r[1] ? valueNode(r[1], sourceOf(r[5], mail, a)) : null, r[1] && r[4] !== false ? badge(r[1]) : null, registerLinks(r[5]), r[2] ? el("span", { className: r[1] ? "context" : "", textContent: r[2] }) : null)); });
     app.replaceChildren(el("p", { className: "subject", textContent: mail.subject || "(no subject)" }));
     var again = el("button", { type: "button", textContent: "Try again" }); again.onclick = update;
     if (mail.bodyError) { app.append(el("div", { className: "notice", role: "status" }, el("strong", { textContent: "Incomplete: Outlook did not supply the text of this email" }), el("div", { textContent: "Only the subject and attachment names were searched. Outlook says: " + mail.bodyError }), el("div", { className: "bar" }, again))); }
     app.append(dl, bar);
     section(a.forwarded ? "Requests in the forwarded email" : a.overview.kind === "Outgoing email" ? "Requests you sent" : "Requests", a.asks.map(function (x) { var li = el("li", {}, valueNode(x.value, sourceOf(x, mail, a), "ask"), badge(x.value)); x.acts.forEach(function (t) { li.append(tag(t)); }); return li; }));
     function shown(x) { return found(x, sourceOf(x, mail, a)); }
-    var also = noCase(a) && a.dates.length + a.numbers.length + a.periods.length ? el("details", {}, el("summary", { textContent: "Also mentioned (" + (a.dates.length + a.numbers.length + a.periods.length) + ")" })) : null; if (also) { app.append(also); }
-    section("Dates", a.dates.slice(0, 25).map(shown), also); section("Periods, not calculated", a.periods.map(shown), also);
-    section("Patent numbers", a.numbers.map(shown), also); section("Other references", a.ownRefs.concat(a.otherRefs).filter(function (x) { return !x.top; }).map(shown)); section("Case data", a.facts.map(shown));
-    section("Publications in files", a.publications.map(function (x) { var li = shown(x); li.insertBefore(el("a", { href: "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }));
+    function left(x) { return !x.top; }
+    function alarm(x) { return !!x.warn; }
+    // In view: what needs a look. Everything else that was found is one click away.
+    var soon = a.dates.filter(function (d) { return d.near && !d.earlier && !(a.overview.deadline && d === a.overview.deadline.found); }), refs = a.ownRefs.concat(a.otherRefs).filter(left), nums = a.numbers.filter(left);
+    section("Other deadline dates", soon.map(shown)); section("Check these", refs.concat(nums).filter(alarm).map(shown));
+    var dates = a.dates.filter(function (d) { return soon.indexOf(d) < 0 && !(a.overview.deadline && d === a.overview.deadline.found); }).slice(0, 25), calm = function (x) { return !x.warn; }, facts = a.facts.filter(left);
+    refs = refs.filter(calm); nums = nums.filter(calm);
+    var count = refs.length + nums.length + dates.length + a.periods.length + facts.length, more = el("details", { className: "more" }, el("summary", { textContent: "More from this email" + (count ? " (" + count + ")" : "") }), info);
+    section("Other references", refs.map(shown), more); section("Patent numbers", nums.map(shown), more); section("Dates", dates.map(shown), more); section("Periods, not calculated", a.periods.map(shown), more); section("Case data", facts.map(shown), more);
+    section("Publications in files", a.publications.map(function (x) { var li = shown(x); var n = Numbers.find(x.value)[0], e = n && n.links.filter(function (l) { return l.id === "esp"; })[0]; li.insertBefore(el("a", { href: e ? e.url : "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }));
     section("Attachments", files.map(function (f) { return attachmentRow(item, f, mail, mySeq); }));
-    app.append(copilotSection(mail, a), el("p", { className: "muted", textContent: "Found with fixed rules, without AI. Click a value to see where it was found. Version " + VERSION + ", read-only." }));
+    app.append(more, copilotSection(mail, a), el("p", { className: "muted", textContent: "Found with fixed rules, without AI. Click a value to see where it was found. Version " + VERSION + ", read-only." }));
   }
 
   async function update() {
@@ -650,6 +737,6 @@
     setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there."); } }, START_LIMIT);
     Office.onReady().then(begin);
   }
-  window.EPCMailInfo = { analyse: analyse, listZip: listZip, checkAnswer: checkAnswer, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind }; // For tests only.
+  window.EPCMailInfo = { analyse: analyse, listZip: listZip, checkAnswer: checkAnswer, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
   start();
 })();

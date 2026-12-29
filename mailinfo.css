@@ -14,6 +14,8 @@ button:disabled { color: #6b7583; cursor: default; }
 .badge.done { background: #dff1e5; border-color: #7dba93; color: #135c30; }
 .muted, .context { color: var(--muted); font-size: 12px; }
 .context { display: block; }
+dl.meta { border: 1px solid #bcc4cf; border-radius: 4px; padding: 8px 10px; }
+.more dl.meta { border: 0; padding: 0; }
 .meta { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 4px 8px; margin: 8px 0 0; }
 .meta dt { color: var(--muted); } .meta dd { margin: 0; overflow-wrap: anywhere; }
 .value, .strong { font-weight: 600; }
@@ -21,6 +23,7 @@ button:disabled { color: #6b7583; cursor: default; }
 ul { list-style: none; margin: 0; padding: 0; }
 li { padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 li:last-child { border-bottom: 0; }
+.links { display: block; font-size: 12px; } .links a, li .links a { color: var(--focus); margin: 0 10px 0 0; display: inline-block; white-space: nowrap; }
 li a { color: var(--focus); margin-left: 6px; font-size: 12px; }
 .tag { display: inline-block; font-size: 11px; line-height: 16px; border-radius: 3px; padding: 0 5px; margin-left: 5px; background: #eceff3; color: #434e5c; }
 .tag.near { background: #fdeadf; color: #8a3b05; } .tag.warn { background: #fff0d6; color: #6d4700; }
