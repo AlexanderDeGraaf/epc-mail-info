@@ -19,9 +19,9 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.4 "Sego
   conic-gradient(#3018a8 0 14deg, #0048c0 0 30deg, #0078d8 0 48deg, #0060c0 0 64deg, #00a8a8 0 84deg, #009090 0 102deg, #00a878 0 120deg, #009048 0 140deg, #009030 0 158deg, #5fae00 0 176deg, #90c000 0 196deg, #c0c000 0 216deg, #e8b400 0 234deg, #f07800 0 254deg, #f06000 0 274deg, #f04800 0 292deg, #d8204c 0 310deg, #a80078 0 328deg, #9018a8 0 346deg, #6018a8 0); }
 [data-look=epc] body { position: fixed; inset: 6px; overflow: auto; border-radius: 5px; }
 [data-look=epc] .viewer { inset: 6px; border-radius: 5px; overflow: hidden; }
-#app { max-width: 720px; margin: 0 auto; padding: 6px 10px 20px; }
-.version { max-width: 720px; height: 0; margin: 0 auto; padding: 0 10px; text-align: right; font-size: 11px; line-height: 30px; color: var(--muted); }
-.subject { margin: 0; padding-right: 44px; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#app { max-width: 720px; margin: 0 auto; padding: 2px 10px 20px; }
+.version { max-width: 720px; margin: 0 auto; padding: 2px 10px 0; text-align: right; font-size: 11px; line-height: 14px; color: var(--muted); }
+.sure { margin-top: 6px; padding: 6px 8px; border-left: 3px solid #b25000; } .sure .bar { margin-top: 5px; }
 h2, summary { font-size: 13px; font-weight: 600; margin: 0 0 2px; padding-top: 7px; border-top: 1px solid var(--line); }
 section, details { margin-top: 12px; }
 summary { cursor: pointer; }
@@ -84,9 +84,8 @@ button.later { border-style: dashed; color: var(--muted); }
 .tools > .wide { flex: 1 1 100%; min-width: 0; margin: 0; } .other > .tools { margin-top: 10px; gap: 8px 6px; }
 .ask { display: flex; gap: 6px; } .ask input { flex: 1; min-width: 0; }
 .tech label { display: block; margin-top: 10px; }
-.brand { display: flex; align-items: center; gap: 7px; padding-right: 44px; margin-bottom: 1px; font-size: 14px; color: var(--ink); } .brand img { flex: none; }
 /* A narrow panel: labels above their values, a thinner frame. */
 @media (max-width: 290px) {
-  .meta { grid-template-columns: minmax(0, 1fr); gap: 0; } .meta dd { margin-bottom: 5px; } .meta dt:empty { display: none; } #app { padding: 5px 6px 16px; } .card section { padding: 5px 7px 6px; } .claude { padding: 5px 7px; }
+  .meta { grid-template-columns: minmax(0, 1fr); gap: 0; } .meta dd { margin-bottom: 5px; } .meta dt:empty { display: none; } #app { padding: 2px 6px 16px; } .card section { padding: 5px 7px 6px; } .claude { padding: 5px 7px; }
   [data-look=epc] body, [data-look=epc] .viewer { inset: 4px; } button.primary { position: static; margin: 4px 0 2px; } .claude.action .steps li:first-child strong { padding-right: 0; } .ask { flex-wrap: wrap; } .links a, li .links a { margin-right: 7px; }
 }
