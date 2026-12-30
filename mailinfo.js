@@ -16,7 +16,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.13.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.14.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- What happened, for "Copy report". Never a text, name, reference or address from an email: only kinds, sizes, times and errors. ---------- */
@@ -613,7 +613,7 @@
   function outcome(x) { return kindOf(x.name) + " " + (x.error ? (/skipped$/.test(x.error) ? "skipped" : /^also inside|more file/.test(x.error) ? "other files inside" : x.error) : x.text.length + " characters" + (x.scan ? ", " + x.note : "") + (x.language ? ", " + x.language : "")); }
   async function checkCase(c) {
     var mail = c.mail, a = analyse(mail), list = claims(a), msg = buildContent(mail, a, list), from = Date.now();
-    tellCase(c, "AI is checking the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : ""));
+    tellCase(c, "AI is checking");
     log("check started: " + JSON.stringify(msg.content).length + " characters, " + msg.sent.length + " attachments, " + msg.cut.length + " cut");
     var answer = await askClaude(msg.content);
     log("check answered in " + Math.round((Date.now() - from) / 1000) + " s: " + answer.items.length + " items, " + answer.evidence.length + " quotes, " + answer.foreign.length + " other language");
@@ -880,24 +880,28 @@
     return { rows: rows, aside: aside, all: all };
   }
 
-  /** The button and the lines below it. */
   /** The status of this email in up to three steps, with the button. The colour follows: grey is waiting, blue is busy, green is done, red is failed. */
   function claudeCheck(c) {
     var mail = c.mail, files = mail.attachments.filter(readable).length, good = mail.read.filter(function (f) { return f.text; }), skip = mail.read.filter(function (f) { return /skipped$/.test(f.error || ""); }).length, bad = mail.read.filter(function (f) { return f.error && !/skipped$|^also inside/.test(f.error); }).length, scans = good.filter(function (f) { return f.scan; }).length;
-    var status = el("div"), progress = el("div"), steps = el("ul", { className: "steps" }), box = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", className: mail.claude ? "" : "primary", textContent: mail.claude ? "Check again" : "Check with AI", disabled: !!c.asked, title: "Sends the text of this email and its attachments to your flow" });
+    var status = el("div"), progress = el("div"), steps = el("ul", { className: "steps" }), box = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", className: "primary", textContent: "Check with AI", title: "Sends the text of this email and its attachments to your flow" });
     function many(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
     function step(state, text, more) { steps.append(el("li", { className: state }, el("span", { className: "sign", textContent: { done: "\u2713", busy: "\u2026", failed: "!", partly: "!", todo: "" }[state] }), el("span", {}, el("strong", { textContent: text }), more ? el("span", { className: "context", textContent: more }) : null))); }
     function draw(text) {
       var reading = !!text && !c.read, checking = !!text && c.asked && c.read; steps.replaceChildren();
-      box.className = "claude " + (text ? "busy" : mail.claudeError ? "failed" : mail.claude && c.read ? "done" : "idle");
-      step(mail.bodyError ? "failed" : "done", mail.bodyError ? "Email text not received" : "Email read");
-      if (files) { step(reading ? "busy" : c.read ? (bad ? "partly" : "done") : "todo", reading ? text : c.read ? (mail.read.length ? many(good.length, "attachment") + " read" : "Attachments cannot be read in this Outlook") : "Attachments", c.read && !reading ? [bad ? bad + " not readable, see below" : "", scans ? many(scans, "scan") + " read with OCR, compare with the page" : "", skip ? skip + " skipped: claims, description, drawings or cited patents" : ""].filter(Boolean).join(". ") : ""); }
+      // Once checked, checking again is not needed. That button is under Technical options.
+      go.hidden = !!c.asked || (!!mail.claude && c.read && !mail.claudeError);
+      box.className = "claude " + (go.hidden ? "" : "action ") + (text ? "busy" : mail.claudeError ? "failed" : mail.claude && c.read ? "done" : "idle");
+      var notes = c.read ? [bad ? bad + " not readable, see below" : "", scans ? many(scans, "scan") + " (OCR)" : "", skip ? skip + " skipped" : ""].filter(Boolean).join(", ") : "", got = files && c.read && mail.read.length ? many(good.length, "attachment") : "";
+      if (mail.bodyError) { step("failed", "Email text not received"); if (got) { step(bad ? "partly" : "done", got + " read", notes); } }
+      else { step(got && bad ? "partly" : "done", "Email " + (got ? "and " + got + " " : "") + "read", got ? notes : files && c.read ? "Attachments cannot be read in this Outlook" : ""); }
+      if (notes && skip) { steps.lastChild.title = "Skipped: claims, description, drawings and cited patents"; }
+      if (files && !c.read) { step(reading ? "busy" : "todo", reading ? text : "Attachments"); }
       var k = mail.claude;
       if (checking) { step("busy", text, "Usually less than a minute. You can look at other emails."); } else if (c.asked) { step("todo", "AI check starts after reading"); } else if (mail.claudeError) { step("failed", "AI check failed", mail.claudeError); }
       else if (k && c.read) {
         // What the AI did not see, apart from the files that step 2 already mentions.
         var unseen = k.left.map(function (x) { return x.split(": ")[0]; }).concat(k.answer.unread).filter(function (n, i, l) { return l.indexOf(n) === i && !routineFile(n) && !mail.read.some(function (f) { return f.name === n && f.error; }); });
-        step("done", "Checked by AI in " + k.time + " s" + (k.at ? ", " + when(new Date(k.at)) : ""), "Click an AI mark for its source. \u2713 behind a value = confirmed by AI." + (k.cut.length ? " Only the first part was sent of: " + k.cut.join(", ") + "." : "") + (unseen.length ? " Not seen by AI: " + unseen.join(", ") + "." : ""));
+        step("done", "Checked by AI in " + k.time + " s" + (k.at ? ", " + when(new Date(k.at)) : ""), (k.cut.length ? "Only the first part was sent of: " + k.cut.join(", ") + ". " : "") + (unseen.length ? "Not seen by AI: " + unseen.join(", ") + "." : ""));
       }
       else { step("todo", "Not checked by AI"); }
     }
@@ -911,7 +915,7 @@
       }
       var now = steps.querySelector("li.busy strong"); if (now) { now.after(busy); }
     };
-    function run() { mail.claudeError = ""; c.asked = true; c.since = Date.now(); go.disabled = true; status.replaceChildren(); c.show(c.status || "Starting"); work(c); }
+    function run() { mail.claudeError = ""; c.asked = true; c.since = Date.now(); status.replaceChildren(); c.show(c.status || "Starting"); work(c); }
     function connect() {
       var field = el("input", { type: "password", autocomplete: "off", placeholder: "https://\u2026api.powerplatform.com/\u2026", "aria-label": "Address of your flow" }), ok = el("button", { type: "button", textContent: "Connect" }), wrong = el("p", { className: "muted" });
       ok.onclick = function () { var address = flowAddress(field.value); if (address) { ready(remember(address)); if (c.dirty) { render(c); } } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
@@ -921,7 +925,7 @@
     go.onclick = function () { if (flow) { run(); } else { connect(); } };
     draw(""); if (c.status) { c.show(c.status); }
     if (mail.claudeError && !c.asked) { var send = el("button", { type: "button", textContent: "Copy report" }); send.onclick = function () { copy(report(c), send); }; status.append(el("div", { className: "bar" }, send)); }
-    box.append(steps, progress, el("div", { className: "bar" }, go), status);
+    box.append(steps, go, progress, status);
     // Out of the way: settings that are hardly ever needed.
     var tech = el("details", { className: "more tech wide", id: "tech" }, el("summary", { textContent: "Technical options" })), state = el("p", { className: "muted" }), forget = el("button", { type: "button", textContent: "Forget flow address" });
     function known() { state.textContent = flow ? "Connected to your flow. The address is kept on this computer only." : "Not connected to a flow."; forget.hidden = !flow; }
@@ -931,7 +935,9 @@
     var wipe = el("button", { type: "button", textContent: "Delete saved results" });
     wipe.onclick = async function () { await Saved.clear(); cases.forEach(function (x) { x.mail.claude = null; x.scans = {}; x.forgotten = true; }); refresh(c); };
     var help = el("button", { type: "button", textContent: "Copy report" }); help.onclick = function () { copy(report(c), help); };
-    tech.append(el("p", { className: "muted", textContent: "Something wrong? Copy a report and send it to the administrator. It holds versions, times, sizes and errors, and no names, numbers or text from the email." }), help, state, forget, el("p", { className: "muted", textContent: "Results of checks and scans are kept on this computer for " + KEEP_DAYS + " days." }), wipe, el("div", {}, choice), el("p", { className: "muted", textContent: "Read-only: this panel cannot change, move or send email." }));
+    var again = el("button", { type: "button", textContent: "Check with AI again", hidden: !mail.claude || !!c.asked }); again.onclick = function () { again.hidden = true; go.onclick(); };
+    var pick = el("select", {}, el("option", { value: "", textContent: "Outlook" }), el("option", { value: "epc", textContent: "EP&C colours" })); pick.value = look(); pick.onchange = function () { look(pick.value); };
+    tech.append(el("label", {}, "Look ", pick), el("div", { className: "bar", hidden: again.hidden }, again), el("p", { className: "muted", textContent: "Something wrong? Copy a report and send it to the administrator. It holds versions, times, sizes and errors, and no names, numbers or text from the email." }), help, state, forget, el("p", { className: "muted", textContent: "Results of checks and scans are kept on this computer for " + KEEP_DAYS + " days." }), wipe, el("div", {}, choice), el("p", { className: "muted", textContent: "Read-only: this panel cannot change, move or send email." }));
     return { box: box, tech: tech };
   }
 
@@ -983,10 +989,30 @@
     return { box: el("div", {}, form, out), field: field };
   }
 
+  /* ---------- Look: the colours of Outlook, with or without the EP&C frame ---------- */
+
+  var LOOK = "epc-mail-info-look";
+  /** Without a value: the present choice. With a value: keeps and shows it. */
+  function look(to) {
+    var now = ""; try { if (to !== undefined) { if (to) { localStorage.setItem(LOOK, to); } else { localStorage.removeItem(LOOK); } } now = localStorage.getItem(LOOK) || ""; } catch (e) { now = to || document.documentElement.getAttribute("data-look") || ""; }
+    now = now === "epc" ? "epc" : ""; if (now) { document.documentElement.setAttribute("data-look", now); } else { document.documentElement.removeAttribute("data-look"); } return now;
+  }
+  function light(hex) { var m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || ""); if (!m) { return -1; } var v = m.slice(1).map(function (x) { x = parseInt(x, 16) / 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; }
+  /** Follows the theme of Outlook. An older Outlook does not tell it, then the panel stays light. */
+  function theme(t) {
+    var root = document.documentElement, l = light(t && t.bodyBackgroundColor), dark = l >= 0 ? l < 0.3 : /[?&]dark=1/.test(location.search); if (dark) { root.setAttribute("data-dark", ""); } else { root.removeAttribute("data-dark"); }
+    // The background of Outlook itself, when the text stays easy to read on it.
+    if (l >= 0 && (dark ? 1.05 / (l + 0.05) : (l + 0.05) / (light("#5c5c5c") + 0.05)) >= (dark ? 10 : 5.5)) { root.style.setProperty("--bg", "#" + t.bodyBackgroundColor.replace("#", "")); } else { root.style.removeProperty("--bg"); }
+  }
+  function dress() {
+    look(); try { theme(Office.context.officeTheme); } catch (e) { theme(null); }
+    try { if (!child && supports("1.14")) { Office.context.mailbox.addHandlerAsync(Office.EventType.OfficeThemeChanged, function (x) { theme(x && x.officeTheme); }); } } catch (e) { /* Then the colours change when the panel opens again. */ }
+  }
+
   function report(c) {
     var o = [], mail = c && c.mail, d = {}; function add(k, v) { o.push(k + ": " + v); } function has(v) { try { return Office.context.requirements.isSetSupported("Mailbox", v); } catch (e) { return false; } }
     try { d = Office.context.diagnostics || {}; } catch (e) { d = {}; }
-    add("EP&C Mail Info", VERSION + ", " + new Date().toISOString()); add("Outlook", [d.host, d.platform, d.version].filter(Boolean).join(", ") || "unknown"); add("Mailbox versions", ["1.1", "1.3", "1.5", "1.8", "1.10", "1.13", "1.15"].filter(has).join(", ") || "none"); add("Browser", clean(navigator.userAgent)); add("Processors", navigator.hardwareConcurrency || "unknown"); add("Panel width", window.innerWidth);
+    add("EP&C Mail Info", VERSION + ", " + new Date().toISOString()); add("Outlook", [d.host, d.platform, d.version].filter(Boolean).join(", ") || "unknown"); add("Mailbox versions", ["1.1", "1.3", "1.5", "1.8", "1.10", "1.13", "1.15"].filter(has).join(", ") || "none"); add("Browser", clean(navigator.userAgent)); add("Processors", navigator.hardwareConcurrency || "unknown"); add("Panel width", window.innerWidth); add("Look", (look() || "outlook") + (document.documentElement.hasAttribute("data-dark") ? ", dark" : ", light"));
     var kept = "no"; try { localStorage.setItem("epc-mail-info-try", "1"); localStorage.removeItem("epc-mail-info-try"); kept = "yes"; } catch (e) { /* no */ } add("Can remember", kept); add("Flow", flow ? "connected, " + new URL(flow).hostname.split(".").slice(-3).join(".") : "not connected"); add("Source window", canWindow() ? (wantsWindow() ? "on" : "off") : "not available");
     if (mail) {
       add("Email text", mail.bodyError ? "not received: " + clean(mail.bodyError) : mail.body.length + " characters"); add("Attachments", mail.attachments.length ? mail.attachments.map(function (a) { return kindOf(a.name) + " " + size(a.size) + (a.inline ? " inline" : "") + (a.type === "file" ? "" : " " + clean(a.type)); }).join(", ") : "none"); add("Reading", c.read ? mail.read.map(outcome).map(clean).join(", ") || "nothing to read" : c.status || "not finished");
@@ -1020,7 +1046,7 @@
     function fail() { if (win === w) { var show = w.here; closeWindow(); show(); } }
     w.timer = setTimeout(fail, 12000);
     try {
-      Office.context.ui.displayDialogAsync(new URL("mailinfo.html?source=1", document.baseURI).href, { height: 80, width: 45, displayInIframe: false }, function (r) {
+      Office.context.ui.displayDialogAsync(new URL("mailinfo.html?source=1" + (document.documentElement.hasAttribute("data-dark") ? "&dark=1" : ""), document.baseURI).href, { height: 80, width: 45, displayInIframe: false }, function (r) {
         if (r.status !== "succeeded") { fail(); return; } if (win !== w) { r.value.close(); return; } w.dialog = r.value;
         w.dialog.addEventHandler("dialogMessageReceived", function (m) { if (win !== w) { return; } if (m.message === "ready") { clearTimeout(w.timer); w.ready = true; w.files = []; sendView(w); } else if (m.message === "close") { closeWindow(); } });
         w.dialog.addEventHandler("dialogEventReceived", function () { if (win === w) { clearTimeout(w.timer); win = null; } });
@@ -1259,7 +1285,7 @@
   }
 
   async function begin(info) {
-    if (live) { return; } if (child && info && info.host) { live = true; startChild(); return; }
+    if (live) { return; } if (info && info.host) { dress(); } if (child && info && info.host) { live = true; startChild(); return; }
     if (!info || info.host !== "Outlook" || !Office.context.mailbox) { notice("Open this from Outlook", "This page only works as an add-in inside Outlook."); return; }
     live = true;
     try { Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, update, function () { /* Without this event the panel still works for the email it was opened on. */ }); } catch (e) { /* Same. */ }
@@ -1272,6 +1298,6 @@
     setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there.", true); } }, START_LIMIT);
     Office.onReady().then(begin);
   }
-  window.EPCMailInfo = { analyse: analyse, inQuote: inQuote, asksReceipt: asksReceipt, report: function () { return report(current); }, listZip: listZip, prompt: PROMPT, claims: claims, buildContent: buildContent, review: review, notSent: notSent, mergedRows: mergedRows, flowAddress: flowAddress, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
+  window.EPCMailInfo = { theme: theme, analyse: analyse, inQuote: inQuote, asksReceipt: asksReceipt, report: function () { return report(current); }, listZip: listZip, prompt: PROMPT, claims: claims, buildContent: buildContent, review: review, notSent: notSent, mergedRows: mergedRows, flowAddress: flowAddress, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
   start();
 })();
