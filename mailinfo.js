@@ -1,8 +1,8 @@
 /*
  * EP&C Mail Info. Shows what can be read from the selected email with fixed rules, without AI.
  *  - Read-only: calls no Outlook function that changes, moves, sends or deletes anything.
- *  - Works without a server. The PDF reader (pdf.js) comes from this same website.
- *  - One exception, only after a click on "Check with Claude": this email, the text of its attachments and the found data go to the
+ *  - Works without a server. The PDF reader (pdf.js) and the scan reader (Tesseract) come from this same website and run on this computer.
+ *  - One exception, only after a click on "Check with AI": this email, the text of its attachments and the found data go to the
  *    Power Automate flow that the user connected, and from there to a scheduled task of Claude. Files themselves are not sent. The flow address is typed in by the user and kept in the
  *    browser storage of this computer until the user removes it. It is never part of this code.
  *  - Attachments are read or opened only after a click, inside this panel.
@@ -15,7 +15,7 @@
  */
 (function () {
   "use strict";
-  var VERSION = "1.9.2", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.10.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
@@ -158,8 +158,8 @@
   }
   // Fixed words that hint at the kind of email. They are mentions, not a classification.
   // Third value: the document category of a file with such a name. Empty when the name does not decide it.
-  var PTO = "PTO correspondence";
-  var TOPICS = [["Final office action", /\bfinal (?:office ?action|rejection)\b/i, PTO], ["Office action", /\b(?:office ?action|examination report|communication (?:pursuant to|under) article 94 ?\(3\)|pr(?:\u00fc|ue)fungsbescheid)(?!\w)/i, PTO], ["Summons to oral proceedings", /\bsummons to (?:attend )?oral proceedings\b/i, PTO],
+  var PTO = "PTO correspondence", AGENT = "Foreign agent correspondence";
+  var TOPICS = [["Non-final office action", /\bnon[-\s\u2010-\u2014]*final (?:office ?action|rejection)\b/i, PTO], ["Final office action", /(?<!\bnon[-\s\u2010-\u2014]*)\bfinal (?:office ?action|rejection)\b/i, PTO], ["Office action", /\b(?:office ?action|examination report|communication (?:pursuant to|under) article 94 ?\(3\)|pr(?:\u00fc|ue)fungsbescheid)(?!\w)/i, PTO], ["Summons to oral proceedings", /\bsummons to (?:attend )?oral proceedings\b/i, PTO],
     ["Search report", /\bsearch ?report\b|\brecherchenbericht\b|\bonderzoeksrapport\b|\bISR\b/i, PTO], ["Written opinion", /\bwritten ?opinion\b|\bschriftelijke opinie\b/i, PTO], ["Preliminary report on patentability", /\bpreliminary report on patentability\b|\bIPRP\b|\bIPER\b/i, PTO],
     ["Rule 161/162", /\brules? ?161\b/i, PTO], ["Rule 71(3)", /\brule 71 ?\(3\)|\bintention to grant\b/i, PTO], ["Allowance or grant", /\bnotice of allowance\b|\bdecision to grant\b|\bissue notification\b|\bcertificate of grant\b|\bverleningsbesluit\w*/i, PTO],
     ["Filing receipt", /\bfiling ?receipt\b|\backnowledge?ment of receipt\b|\bontvangstbevestiging\b/i, PTO], ["Formal deficiency", /\binvitation to (?:correct|remedy)\b|\bnotice to file (?:corrected|missing)\b|\bdeficienc(?:y|ies)\b/i, PTO], ["Publication notice", /\bnotice of publication\b|\bpublication notice\b/i, PTO], ["Loss of rights", /\bloss of rights\b/i, PTO],
@@ -171,10 +171,11 @@
   function fileKind(name) {
     var n = tidyName(name), hit = null, letter = /\b(L\d{3})\b/.exec(n);
     if (letter && new RegExp("\\b" + OWN + "\\b").test(n)) { return { type: "OCNL letter " + letter[1], category: PTO }; }
+    if (/\b(?:report(?:ing)? letter|letter report(?:ing)?|letter of report)\b/i.test(n)) { return { type: "Reporting letter", category: AGENT }; }
     TOPICS.forEach(function (t) { if (!hit && t[2] && t[1].test(n)) { hit = { type: t[0], category: t[2] }; } });
     return hit || (PUBFILE.test(n) ? { type: "Published document", category: "Literature" } : null);
   }
-  function findTopics(text) { return TOPICS.map(function (t) { var m = t[1].exec(text); return m ? { value: t[0], context: around(text, m) } : null; }).filter(Boolean).filter(function (t, i, l) { return !(t.value === "Office action" && l.some(function (x) { return x.value === "Final office action"; })) && t.value !== "Application text" && t.value !== "Drawings" && t.value !== "Declaration"; })
+  function findTopics(text) { return TOPICS.map(function (t) { var m = t[1].exec(text); return m ? { value: t[0], context: around(text, m) } : null; }).filter(Boolean).filter(function (t, i, l) { return !(t.value === "Office action" && l.some(function (x) { return /final office action$/i.test(x.value); })) && t.value !== "Application text" && t.value !== "Drawings" && t.value !== "Declaration"; })
     .concat(/\bOCNL\b/.test(text) ? all(/\bL\d{3}\b/g, text, function (m) { return { value: "OCNL letter " + m[0], context: around(text, m) }; }) : []); }
   function findOtherRefs(text) {
     return all(/\b((?:our|your|client|agent|attorney|onze|uw|ihr|unser)\s+(?:ref(?:erence|erentie)?|docket|file|zeichen|kenmerk)(?:\s*(?:no|nr|number))?(?=\W)|(?:ref(?:erence|erentie)?|docket|kenmerk|zeichen)(?:\s*(?:no|nr|number))?(?=\.?\s*:))\.?\s*:?[ \t]*([^\s:;,][^\n\r;,|]{1,45}?)(?=\s+[-\u2013]\s|\s+(?:and|for|please|we|en|voor|und)\s|\s{2,}|\s*[\n\r;,|]|\s*$)/gi, text, function (m) {
@@ -304,7 +305,7 @@
     else if (sp.internal) { r.category = "Internal correspondence"; r.kind = asks.length ? "Internal instructions" : "Internal correspondence"; r.why = asks.length ? "a colleague asks something" : "sent by a colleague, no request found"; }
     else {
       var firm = FIRM.exec(sp.text);
-      r.category = !d ? "" : firm ? "Foreign agent correspondence" : "";
+      r.category = !d ? "" : firm ? AGENT : "";
       if (!decide && (m = REPORTED.exec(t))) { r.kind = "Filing report"; r.why = "the text says \u201c" + m[0].replace(/\s+/g, " ") + "\u201d"; }
       else if (!decide && (m = RECEIPT.exec(t))) { r.kind = "Confirmation"; r.why = "the text says \u201c" + m[0].replace(/\s+/g, " ") + "\u201d"; }
       else if (!d) { r.kind = "Not determined"; r.why = "no sender address available"; }
@@ -337,7 +338,7 @@
     ["Filing date", "filing date|date of filing|indieningsdatum|anmeldetag"], ["Priority", "priority(?: date| number| no\\.?| claimed)?|prioriteit(?:sdatum)?"], ["Publication date", "publication date|publicatiedatum"], ["Patent number", "patent (?:no|number|nr)\\.?|octrooinummer"], ["Grant date", "grant date|date of grant|verleningsdatum"], ["Client", "client(?: name)?|cli\u00ebnt"]];
   function findLabelled(text) {
     return LABELS.reduce(function (acc, l) {
-      return acc.concat(all(new RegExp("^[ \\t\u2022*-]*(?:" + l[1] + ")[ \\t]*:[ \\t]*(\\S[^\\n]{1,140})$", "gim"), text, function (m) { var v = m[1].trim(); return { value: v, key: l[0] + v.toUpperCase(), label: l[0], context: "" }; }).slice(0, 3));
+      return acc.concat(all(new RegExp("^[ \\t\u2022*-]*(?:" + l[1] + ")[ \\t]*:[ \\t]*(\\S[^\\n]{1,140})$", "gim"), text, function (m) { var v = m[1].trim(); if (/_{4,}|\.{5,}/.test(v)) { return null; } return { value: v, key: l[0] + v.toUpperCase(), label: l[0], context: "" }; }).slice(0, 3));
     }, []);
   }
   /** Title and applicant in a table of a file, where no colon separates the label from the value. */
@@ -434,10 +435,41 @@
     try { return { doc: await task.promise, close: function () { task.destroy(); } }; } catch (e) { task.destroy(); throw new Error(e && e.name === "PasswordException" ? "password protected" : "not a readable PDF"); }
   }
   async function pageItems(doc, n) { return (await (await doc.getPage(n)).getTextContent()).items.map(function (x) { return { text: (x.str || "") + (x.hasEOL ? "\n" : ""), len: (x.str || "").length, t: x.transform, w: x.width, h: x.height }; }); }
-  async function pdfText(bytes) {
-    var pdf = await openPdf(bytes), text = "", total = pdf.doc.numPages, n = Math.min(total, MAX_PAGES);
-    try { for (var i = 1; i <= n; i++) { text += (await pageItems(pdf.doc, i)).map(function (x) { return x.text; }).join("") + "\f\n"; } } finally { pdf.close(); }
-    return { text: text, note: total > n ? "first " + n + " of " + total + " pages" : total + (total === 1 ? " page" : " pages") };
+  /* Pages without text are scans. They are read on this computer with Tesseract, so the page image goes nowhere. */
+  var MAX_SCAN = 15, scanReader = null;
+  /** An EP&C reference has a fixed form, so a letter O that OCR saw between its digits is a zero. Nothing else is repaired. */
+  function scanWord(t) { return t.replace(/^(\W*P)([\dOoIl]{5})([A-Z]{2})([\dOoIl]{2})(?![A-Za-z\d])/, function (m, p, a, c, b) { function n(x) { return x.replace(/[Oo]/g, "0").replace(/[Il]/g, "1"); } return /\d{2}/.test(a) ? p + n(a) + c + n(b) : m; }); }
+  async function scanPages(doc, pages, tell, alive) {
+    var here = new URL("ocr/", document.baseURI).href, lib, worker, out = {};
+    if (!scanReader) { scanReader = import("./ocr/tesseract.esm.min.js"); scanReader.catch(function () { scanReader = null; }); }
+    lib = await scanReader; lib = lib.default || lib;
+    worker = await lib.createWorker("eng", 1, { workerPath: here + "worker.min.js", corePath: here + "tesseract-core-simd-lstm.wasm.js", langPath: here.replace(/\/$/, ""), workerBlobURL: false, gzip: true, cacheMethod: "none", errorHandler: function () {} });
+    try {
+      for (var i = 0; i < pages.length && alive(); i++) {
+        tell("Reading scan, page " + (i + 1) + " of " + pages.length);
+        var pg = await doc.getPage(pages[i]), one = pg.getViewport({ scale: 1 }), view = pg.getViewport({ scale: Math.min(4, 2200 / Math.max(one.width, one.height)) * 1.15 }), canvas = el("canvas", { width: Math.floor(view.width), height: Math.floor(view.height) });
+        await pg.render({ canvas: canvas, viewport: view }).promise;
+        var words = [], got = (await worker.recognize(canvas, {}, { blocks: true, text: false })).data;
+        (got.blocks || []).forEach(function (b) { b.paragraphs.forEach(function (q) { q.lines.forEach(function (l) {
+          var good = l.words.filter(function (w) { return w.confidence > 20 && w.text.trim(); });
+          good.forEach(function (w, n) { words.push({ text: scanWord(w.text) + (n < good.length - 1 ? " " : "\n"), len: w.text.length, box: [w.bbox.x0 / canvas.width, w.bbox.y0 / canvas.height, w.bbox.x1 / canvas.width, w.bbox.y1 / canvas.height] }); });
+        }); if (words.length) { words[words.length - 1].text += "\n"; } }); });
+        out[pages[i]] = words; canvas.width = canvas.height = 0;
+      }
+    } finally { worker.terminate(); }
+    return out;
+  }
+  async function pdfText(bytes, tell, alive) {
+    var pdf = await openPdf(bytes), total = pdf.doc.numPages, n = Math.min(total, MAX_PAGES), pages = [], empty = [], scan = null, why = "", read = 0;
+    try {
+      for (var i = 1; i <= n; i++) { pages[i] = (await pageItems(pdf.doc, i)).map(function (x) { return x.text; }).join(""); if (pages[i].replace(/\s/g, "").length < 25) { empty.push(i); } }
+      // One empty page in a letter is no scan. Half of the pages is.
+      if (empty.length * 2 >= n) {
+        try { scan = await scanPages(pdf.doc, empty.slice(0, MAX_SCAN), tell || function () {}, alive || function () { return true; }); } catch (e) { why = "scan, text recognition did not start"; }
+        Object.keys(scan || {}).forEach(function (k) { read++; pages[k] = scan[k].map(function (w) { return w.text; }).join(""); });
+      }
+    } finally { pdf.close(); }
+    return { text: pages.slice(1).map(function (t) { return t + "\f\n"; }).join(""), scan: scan, why: why, note: scan ? "scan, " + read + " of " + total + " pages read with OCR" : total > n ? "first " + n + " of " + total + " pages" : total + (total === 1 ? " page" : " pages") };
   }
   async function wordText(bytes) {
     var f = listZip(bytes).filter(function (x) { return x.name === "word/document.xml"; })[0]; if (!f) { throw new Error("not a readable Word file"); }
@@ -446,19 +478,19 @@
     return { text: out, note: "Word" };
   }
   /** Reads one file, or every PDF and Word file in a ZIP. Returns [{name, text, note} or {name, error}]. */
-  async function readFile(name, bytes, room) {
+  async function readFile(name, bytes, room, tell, alive) {
     if (/\.zip$/i.test(name)) {
       var out = [], index = listZip(bytes), list = index.filter(function (f) { return /\.(pdf|docx)$/i.test(f.name); }), rest = index.filter(function (f) { return list.indexOf(f) < 0; });
       for (var i = 0; i < list.length; i++) {
         var inner = list[i].name; if (out.length >= room) { out.push({ name: name, error: (list.length - i) + " more file(s), limit reached" }); break; }
-        try { skipped(inner); out = out.concat(await readFile(inner, await unzip(bytes, list[i]), 1)); } catch (e) { out.push({ name: inner, error: e.message }); }
+        try { skipped(inner); out = out.concat(await readFile(inner, await unzip(bytes, list[i]), 1, tell, alive)); } catch (e) { out.push({ name: inner, error: e.message }); }
       }
       if (rest.length) { out.push({ name: name, error: "also inside, other file types: " + rest.slice(0, 20).map(function (f) { return f.name; }).join(", ") + (rest.length > 20 ? " and " + (rest.length - 20) + " more" : "") }); }
       return out.length ? out : [{ name: name, error: "empty ZIP" }];
     }
-    var r = await (/\.pdf$/i.test(name) ? pdfText(bytes) : wordText(bytes)), text = r.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a position in the text stays a position in the file.
-    if (text.replace(/\s/g, "").length < 40) { return [{ name: name.split("/").pop(), error: "no readable text, probably a scan", bytes: bytes }]; }
-    return [{ name: name.split("/").pop(), text: text, note: r.note, bytes: bytes }];
+    var r = await (/\.pdf$/i.test(name) ? pdfText(bytes, tell, alive) : wordText(bytes)), text = r.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a position in the text stays a position in the file.
+    if (text.replace(/\s/g, "").length < 40) { return [{ name: name.split("/").pop(), error: r.scan ? "scan, no text found with OCR" : "no readable text, probably a scan" + (r.why ? ", OCR did not start" : ""), bytes: bytes }]; }
+    return [{ name: name.split("/").pop(), text: text, note: r.note, bytes: bytes, scan: r.scan || null }];
   }
   // Claims, descriptions, drawings and cited publications hold nothing that this panel looks for.
   function skipped(name) { var k = fileKind(name.split("/").pop()); if (k && /^(?:Text|Drawings|Literature)$/.test(k.category)) { throw new Error(k.type.toLowerCase() + ", skipped"); } }
@@ -473,7 +505,7 @@
         skipped(a.name);
         if (a.size > MAX_ZIP) { throw new Error("larger than 25 MB"); }
         if (out.length >= MAX_FILES) { throw new Error("limit of " + MAX_FILES + " files reached"); }
-        var got = await readFile(a.name, await content(item, a), MAX_FILES - out.length); got.forEach(function (g) { g.id = a.id; }); out = out.concat(got);
+        var got = await readFile(a.name, await content(item, a), MAX_FILES - out.length, progress, alive); got.forEach(function (g) { g.id = a.id; }); out = out.concat(got);
       } catch (e) { out.push({ name: a.name, id: a.id, error: e.message }); }
     }
     return out;
@@ -544,7 +576,7 @@
   }
   function found(x, open) { return el("li", {}, valueNode(x.value, open), /^(?:Unclear|Year)/.test(x.note || "") ? null : badge(x.value), x.near ? tag("near \u201c" + x.near + "\u201d", "near") : null, x.label ? tag(x.label) : null, x.note || x.warn ? tag(x.note || x.warn, "warn") : null, tag(x.where), registerLinks(x), x.context && x.where !== "subject" && x.context !== x.value ? el("span", { className: "context", textContent: x.context }) : null); }
 
-  /* ---------- Check with Claude, through a flow of the user ---------- */
+  /* ---------- Check with AI, through a flow of the user ---------- */
 
   var KEY = "epc-mail-info-flow", flow = "", MAX_SEND = 60000, WAIT = 125000; // The task accepts 65,536 characters, including the callback address that the flow adds.
   /** Only an address of Power Automate is accepted, so that an email can never go to another website by mistake. */
@@ -570,17 +602,17 @@
   /** The message for Claude, text only: email, text of attachments, found data. The instruction itself is in the scheduled task. Returns {content, sent, left, cut}. */
   function buildContent(mail, a, list) {
     var head = "EMAIL\nSubject: " + mail.subject + "\nFrom: " + person(mail.from) + "\nTo: " + fit((mail.to || []).map(person).join("; "), 1000) + "\nReceived: " + when(mail.received || mail.created) + "\n\n", data = "DATA FOUND BY THE PROGRAM\n" + JSON.stringify(list);
-    var left = [], cut = [], files = mail.read.filter(function (f) { if (!f.text) { left.push(f.name + ": " + f.error); } return f.text; }).map(function (f) { return { name: f.name, text: f.text.replace(/[ \t]+/g, " ").replace(/\s*[\n\f]\s*/g, "\n").trim() }; });
+    var left = [], cut = [], files = mail.read.filter(function (f) { if (!f.text) { left.push(f.name + ": " + f.error); } return f.text; }).map(function (f) { return { name: f.name, scan: !!f.scan, text: f.text.replace(/[ \t]+/g, " ").replace(/\s*[\n\f]\s*/g, "\n").trim() }; });
     mail.attachments.forEach(function (x) { if (!x.inline && !readable(x)) { left.push(x.name + ": this file type is not read"); } });
     // The email goes first. The attachments share the rest: small ones go whole, long ones are cut.
-    var room = MAX_SEND - 3000 - sentLength(head) - sentLength(data), need = files.reduce(function (n, f) { return n + sentLength(f.text) + sentLength(f.name) + 150; }, 0), body = fit(a.body, Math.max(room - need, Math.floor(room * 0.6))); if (body !== a.body) { cut.push("email"); } room -= sentLength(body);
+    var room = MAX_SEND - 3000 - sentLength(head) - sentLength(data), need = files.reduce(function (n, f) { return n + sentLength(f.text) + sentLength(f.name) + 280; }, 0), body = fit(a.body, Math.max(room - need, Math.floor(room * 0.6))); if (body !== a.body) { cut.push("email"); } room -= sentLength(body);
     files.slice().sort(function (x, y) { return sentLength(x.text) - sentLength(y.text); }).forEach(function (f, i) {
-      var share = Math.floor(room / (files.length - i)) - 150 - sentLength(f.name), t = share < 400 ? "" : fit(f.text, share);
+      var share = Math.floor(room / (files.length - i)) - 280 - sentLength(f.name), t = share < 400 ? "" : fit(f.text, share);
       if (!t) { f.text = ""; left.push(f.name + ": no room left"); return; }
-      if (t !== f.text) { cut.push(f.name); } f.text = t; room -= sentLength(t) + sentLength(f.name) + 150;
+      if (t !== f.text) { cut.push(f.name); } f.text = t; room -= sentLength(t) + sentLength(f.name) + 280;
     });
     files = files.filter(function (f) { return f.text; });
-    var content = [{ type: "text", text: head + body }].concat(files.map(function (f) { return { type: "text", text: "ATTACHMENT: " + f.name + "\n\n" + f.text }; }));
+    var content = [{ type: "text", text: head + body }].concat(files.map(function (f) { return { type: "text", text: "ATTACHMENT: " + f.name + (f.scan ? "\nThis is a scan, read with OCR. Single characters can be wrong. Quote it as it stands here." : "") + "\n\n" + f.text }; }));
     content.push({ type: "text", text: (left.length ? "Attachments that you do not get: " + fit(left.join("; "), 1500) + "\n\n" : "") + (cut.length ? "Only the first part is included of: " + fit(cut.join("; "), 1000) + "\n\n" : "") + data });
     return { content: content, sent: files.map(function (f) { return f.name; }), left: left, cut: cut };
   }
@@ -591,11 +623,11 @@
     try { r = await fetch(flow, { method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify({ action: "CHECK_EMAIL", content: content }), signal: stop.signal, credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" }); text = await r.text(); }
     catch (e) { throw new Error(stop.signal.aborted ? "No answer within two minutes. Look at the run in Power Automate." : "The flow could not be reached, or its answer was blocked. Check the address and the header Access-Control-Allow-Origin in the Response action."); }
     finally { clearTimeout(timer); }
-    try { d = JSON.parse(text); } catch (e) { throw new Error(text ? "The flow gave no readable answer (status " + r.status + "). Look at the run in Power Automate." : "The flow gave an empty answer (status " + r.status + "). Claude probably did not answer in time. Look at the run in Power Automate."); }
+    try { d = JSON.parse(text); } catch (e) { throw new Error(text ? "The flow gave no readable answer (status " + r.status + "). Look at the run in Power Automate." : "The flow gave an empty answer (status " + r.status + "). The AI probably did not answer in time. Look at the run in Power Automate."); }
     var why = d && d.error && (typeof d.error === "string" ? d.error : d.error.message || "unknown reason");
-    if (why === "No answer from the routine") { throw new Error("Claude did not answer in time, or could not deliver the answer. Look at the last run of the scheduled task in Claude."); }
+    if (why === "No answer from the routine") { throw new Error("The AI did not answer in time, or could not deliver the answer. Look at the last run of the scheduled task."); }
     if (why || !r.ok) { throw new Error("The flow reported an error (status " + r.status + ")" + (why ? ": " + String(why).slice(0, 300) : ".")); }
-    try { return cleanAnswer(d); } catch (e) { throw new Error("Claude\u2019s answer does not have the agreed form."); }
+    try { return cleanAnswer(d); } catch (e) { throw new Error("The answer of the AI does not have the agreed form."); }
   }
   // The words of the EP&C mail assessment skill: the role of the sender, never a name, and the kind of work.
   var ROLE = /^(?:Client|Agent|Colleague|EPO(?: \((?:ISA|IPEA)\))?|OCNL|USPTO|WIPO|[A-Z]{2} patent authority)$/;
@@ -617,7 +649,7 @@
       var x = texts[i]; if (tight(x.text).indexOf(key) < 0) { continue; }
       // Line breaks and spaces may differ between the file and the quote.
       var parts = quote.split(/\s+/).filter(Boolean).map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }), m = new RegExp(parts.join("\\s+")).exec(x.text);
-      return { state: "found", where: x.name, open: (function (x, at, n) { return function () { if (x.file) { showFile(x.file, at, n); } else { showText("Email", x.text, at, n); } }; })(x, m ? m.index : 0, m ? m[0].length : 0) };
+      return { state: "found", where: x.name, scan: !!(x.file && x.file.scan), open: (function (x, at, n) { return function () { if (x.file) { showFile(x.file, at, n); } else { showText("Email", x.text, at, n); } }; })(x, m ? m.index : 0, m ? m[0].length : 0) };
     }
     return { state: "missing" };
   }
@@ -657,7 +689,7 @@
       }
       rows.push(r);
     });
-    list.forEach(function (c) { if (!seen[c.id]) { rows.push({ field: c.field, old: c.value, value: c.value, verdict: "skipped", quote: "", reason: "", proof: null, warn: "not checked by Claude" }); } });
+    list.forEach(function (c) { if (!seen[c.id]) { rows.push({ field: c.field, old: c.value, value: c.value, verdict: "skipped", quote: "", reason: "", proof: null, warn: "not checked by AI" }); } });
     return rows;
   }
   /** "a; b" as separate points. Nothing asked gives an empty list. */
@@ -665,7 +697,7 @@
   function claudeText(a, answer, rows) {
     var use = rows.filter(function (r) { return r.verdict !== "not_supported" && r.verdict !== "skipped"; }), ask = points(answer.gevraagd), out = [];
     var DUTCH = { "EP&C ref.": "EP&C-ref.", "Their ref.": "Ref. afzender", Number: "Nummer", Title: "Titel", Applicant: "Aanvrager", Inventor: "Uitvinder", "Filing date": "Indieningsdatum", Priority: "Prioriteit", "Grant date": "Verleningsdatum", Costs: "Kosten" }, role = { Client: "Cli\u00ebnt", Colleague: "Collega" }[answer.role] || answer.role.replace(/^([A-Z]{2}) patent authority$/, "octrooi-instantie $1");
-    function mark(r) { return r.warn ? " [controleren]" : ""; }
+    function mark(r) { return r.warn ? " [controleren]" : r.proof && r.proof.scan ? " [uit scan]" : ""; }
     if (answer.samenvatting) { out.push("Samenvatting: " + answer.samenvatting); }
     if (role) { out.push("Afzender: " + role + (answer.type ? ", " + TYPES[answer.type] : "")); } if (answer.document) { out.push("Document: " + answer.document); }
     if (ask.length) { out.push("Gevraagd:"); ask.forEach(function (x) { out.push("- " + x); }); }
@@ -676,11 +708,11 @@
 
   /** The info box after the check: what the panel found and what Claude confirmed, corrected or added, in one list. Same rows as glanceRows, with {open, links, tags, old, list} as last part. */
   function mergedRows(mail, a) {
-    var c = mail.claude, ans = c.answer, base = glanceRows(a), all = review(ans, c.list, mail, a, c.part), rows = [], aside = [], kind = base.filter(function (r) { return r[0] === "Kind"; })[0], AI = ["AI", "ai", "From Claude"];
+    var c = mail.claude, ans = c.answer, base = glanceRows(a), all = review(ans, c.list, mail, a, c.part), rows = [], aside = [], kind = base.filter(function (r) { return r[0] === "Kind"; })[0], AI = ["AI", "ai", "From AI"];
     /** The marks behind a sentence of Claude: one button for each quote that was found, a red mark for a quote that was not. */
     function marks(of) {
       var list = ans.evidence.filter(function (x) { return x.of === of; }).slice(0, 4).map(function (x) { return lookUp(x.quote, x.source, mail, a); }), good = list.filter(function (x) { return x.state === "found"; });
-      var out = good.length ? good.map(function (x, i) { return ["AI" + (good.length > 1 ? " " + (i + 1) : ""), "ai", "From Claude. Click to see the source", x.open]; }) : [AI]; if (list.length > good.length) { out.push(["quote not found", "bad"]); } return out;
+      var out = good.length ? good.map(function (x, i) { return ["AI" + (good.length > 1 ? " " + (i + 1) : ""), "ai", "From AI. Click to see the source", x.open]; }) : [AI]; if (list.length > good.length) { out.push(["quote not found", "bad"]); } return out;
     }
     var known = a.ownRefs.concat(a.otherRefs, a.numbers, a.facts), ORDER = ["Deadline", "EP&C ref.", "Their ref.", "Number", "Title", "Applicant", "Inventor", "Filing date", "Priority", "Grant date", "Costs"];
     if (ans.samenvatting) { rows.push(["Summary", "", ans.samenvatting, "", false, null, false, { tags: marks("samenvatting") }]); }
@@ -696,7 +728,8 @@
         // Extra data that only confirms the panel stays under "More from this email".
         if (own && !r.warn && x && !x.top && f !== "Deadline") { return; } if (r.verdict === "skipped" && x && !x.top && f !== "Deadline") { return; }
         if (x) { x.top = true; }
-        if (r.verdict === "confirmed") { e.tags.push(["\u2713", "ok", "Confirmed by Claude"]); } else if (r.verdict !== "skipped") { e.tags.push(e.open ? ["AI", "ai", "From Claude. Click to see the source", e.open] : AI); } if (r.verdict === "corrected") { e.old = r.old; why = r.reason; }
+        if (r.verdict === "confirmed") { e.tags.push(["\u2713", "ok", "Confirmed by AI"]); } else if (r.verdict !== "skipped") { e.tags.push(e.open ? ["AI", "ai", "From AI. Click to see the source", e.open] : AI); } if (r.verdict === "corrected") { e.old = r.old; why = r.reason; }
+        if (r.proof && r.proof.scan) { e.tags.push(["scan", "warn", "Read with OCR. Compare it with the page."]); }
         if (r.warn) { e.tags.push([r.warn, r.verdict === "skipped" ? "warn" : "bad"]); }
         if (f === "Number") { var m = own ? x : Numbers.find(r.value)[0]; e.links = !r.warn || r.verdict === "skipped" ? m : null; }
         var hot = "";
@@ -712,7 +745,7 @@
 
   /** The button and the lines below it. */
   function claudeCheck(item, mail, a, mySeq) {
-    var status = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with Claude" });
+    var status = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with AI" });
     /** A moving bar with the seconds. No percentage, because Claude does not report how far it is. */
     var busy = null;
     function tell(t) {
@@ -728,7 +761,7 @@
       try {
         // The same reading rules as the button "Read attachments": claims, descriptions, drawings and cited patents stay out.
         if (!mail.read.length && mail.attachments.some(readable) && supports("1.8")) { var got = await readAttachments(item, mail, tell, function () { return mySeq === seq; }); if (mySeq !== seq) { return; } mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); a = analyse(mail); }
-        var list = claims(a), msg = buildContent(mail, a, list); tell("Claude is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". Usually less than a minute.");
+        var list = claims(a), msg = buildContent(mail, a, list); tell("AI is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". Usually less than a minute.");
         var from = Date.now(), answer = await askClaude(msg.content); if (mySeq !== seq) { return; }
         mail.claude = { answer: answer, list: list, left: msg.left, cut: msg.cut, part: msg.cut.concat(mail.read.map(function (f) { return f.name; }).filter(function (n) { return msg.sent.indexOf(n) < 0; })), sent: msg.sent, time: Math.round((Date.now() - from) / 1000) };
       } catch (e) { if (mySeq !== seq) { return; } mail.claudeError = String(e.message || e); }
@@ -739,12 +772,12 @@
       ok.onclick = function () { var address = flowAddress(field.value); if (address) { ready(remember(address)); } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
       status.replaceChildren(el("p", { className: "muted", textContent: "Paste the address of your flow once. It is remembered on this computer only, until you remove it under Technical options." }), field, el("div", { className: "bar" }, ok), wrong); field.focus();
     }
-    function ready(kept) { status.replaceChildren(el("p", { className: "muted" }, "Connected. " + (kept === false ? "Outlook does not let the panel remember the address. " : "") + "Check with Claude sends the text of this email" + (mail.attachments.some(readable) ? " and its attachments" : "") + " to your flow.")); }
+    function ready(kept) { status.replaceChildren(el("p", { className: "muted" }, "Connected. " + (kept === false ? "Outlook does not let the panel remember the address. " : "") + "Check with AI sends the text of this email" + (mail.attachments.some(readable) ? " and its attachments" : "") + " to your flow.")); }
     go.onclick = function () { if (flow) { run(); } else { connect(); } };
     if (mail.claudeError) { status.append(el("div", { className: "notice", textContent: mail.claudeError })); }
     else if (mail.claude) {
-      var c = mail.claude, left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": Claude could not read it"; })).map(function (x) { return x.split(": ")[0]; }), plainFiles = left.filter(routineFile).length; left = left.filter(function (n) { return !routineFile(n); });
-      status.append(el("p", { className: "muted" }, "Checked by Claude in " + c.time + " s. AI = from Claude, click it for the source. \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (plainFiles ? "Skipped: " + plainFiles + (plainFiles > 1 ? " files" : " file") + " with claims, description, drawings or cited patents. " : "") + (c.cut.length ? "Only the first part sent: " + c.cut.join(", ") + ". " : "")));
+      var c = mail.claude, left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": could not be read"; })).map(function (x) { return x.split(": ")[0]; }), plainFiles = left.filter(routineFile).length; left = left.filter(function (n) { return !routineFile(n); });
+      status.append(el("p", { className: "muted" }, "Checked by AI in " + c.time + " s. Click an AI mark for its source. \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (mail.read.some(function (t) { return t.scan && t.text; }) ? "Scan = read with OCR, compare it with the page. " : "") + (plainFiles ? "Skipped: " + plainFiles + (plainFiles > 1 ? " files" : " file") + " with claims, description, drawings or cited patents. " : "") + (c.cut.length ? "Only the first part sent: " + c.cut.join(", ") + ". " : "")));
     } else if (flow) { ready(); }
     // Out of the way: settings that are hardly ever needed.
     var tech = el("details", { className: "more tech" }, el("summary", { textContent: "Technical options" })), state = el("p", { className: "muted" }), forget = el("button", { type: "button", textContent: "Forget flow address" });
@@ -780,7 +813,7 @@
     function fail() { if (win === w) { var show = w.here; closeWindow(); show(); } }
     w.timer = setTimeout(fail, 12000);
     try {
-      Office.context.ui.displayDialogAsync(new URL("mailinfo.html?source=1", document.baseURI).href, { height: 80, width: 45, displayInIframe: true }, function (r) {
+      Office.context.ui.displayDialogAsync(new URL("mailinfo.html?source=1", document.baseURI).href, { height: 80, width: 45, displayInIframe: false }, function (r) {
         if (r.status !== "succeeded") { fail(); return; } if (win !== w) { r.value.close(); return; } w.dialog = r.value;
         w.dialog.addEventHandler("dialogMessageReceived", function (m) { if (win !== w) { return; } if (m.message === "ready") { clearTimeout(w.timer); w.ready = true; w.files = []; sendView(w); } else if (m.message === "close") { closeWindow(); } });
         w.dialog.addEventHandler("dialogEventReceived", function () { if (win === w) { clearTimeout(w.timer); win = null; } });
@@ -805,7 +838,7 @@
     function draw() {
       if (!last) { return; } if (last.kind === "text") { textHere(last.title, last.text, last.at, last.length); return; }
       var f = files[last.file]; if (last.kind === "pdf" && f && f.got === f.parts.length) {
-        var raw = f.parts.map(atob).join(""), bytes = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); } pdfHere(last.title, bytes, last.page, last.from, last.length); last = null;
+        var raw = f.parts.map(atob).join(""), bytes = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); } pdfHere(last.title, bytes, last.page, last.from, last.length, last.boxes); last = null;
       }
     }
     function empty() { files = []; last = null; notice("No source selected", "Click a value or an AI mark in the panel to see its source here."); }
@@ -816,12 +849,12 @@
     }, function () { Office.context.ui.messageParent("ready"); });
   }
   function showText(title, text, at, length) { function here() { textHere(title, text, at, length); } if (!toWindow({ kind: "text", title: title, text: text, at: at, length: length }, here)) { here(); } }
-  function showPdf(name, bytes, page, from, length) { function here() { pdfHere(name, bytes, page, from, length); } if (!toWindow({ kind: "pdf", title: name, bytes: bytes, page: page || 1, from: from || 0, length: length || 0 }, here)) { here(); } }
+  function showPdf(name, bytes, page, from, length, boxes) { function here() { pdfHere(name, bytes, page, from, length, boxes); } if (!toWindow({ kind: "pdf", title: name, bytes: bytes, page: page || 1, from: from || 0, length: length || 0, boxes: boxes || null }, here)) { here(); } }
   function textHere(title, text, at, length) {
     var v = openViewer(title), mark = el("mark", { textContent: text.slice(at, at + length) });
     v.bar.remove(); v.body.append(el("div", { className: "vtext" }, text.slice(0, at), length ? mark : null, text.slice(at + length))); if (length) { mark.scrollIntoView({ block: "center" }); }
   }
-  async function pdfHere(name, bytes, page, from, length) {
+  async function pdfHere(name, bytes, page, from, length, boxes) {
     var v = openViewer(name), now = page || 1, scale = 0, turn = 0, label = el("span", { className: "muted" }), sheet = el("div", { className: "sheet" });
     function button(text, name, fn) { var b = el("button", { type: "button", textContent: text, "aria-label": name, title: name }); b.onclick = fn; v.bar.append(b); return b; }
     var prev = button("\u2039", "Previous page", function () { now--; draw(); }), next = button("\u203a", "Next page", function () { now++; draw(); }); v.bar.append(label);
@@ -842,6 +875,7 @@
         sheet.replaceChildren(canvas); sheet.style.width = view.width + "px"; v.body.replaceChildren(sheet);
         if (now === page && length) {
           var items = await pageItems(doc, now), pos = 0, first = null; if (viewer !== v || mine !== turn) { return; }
+          if (boxes && boxes.length) { items = []; boxes.forEach(function (q) { var hit = el("div", { className: "hit" }); hit.style.left = q[0] * view.width - 1 + "px"; hit.style.top = q[1] * view.height - 1 + "px"; hit.style.width = (q[2] - q[0]) * view.width + 2 + "px"; hit.style.height = (q[3] - q[1]) * view.height + 2 + "px"; sheet.append(hit); first = first || hit; }); }
           items.forEach(function (x) {
             var a = Math.max(from, pos) - pos, b = Math.min(from + length, pos + x.len) - pos; pos += x.text.length; if (b <= a || !x.w) { return; }
             // Corners of the marked part, from page to screen. Works for turned pages too.
@@ -856,9 +890,11 @@
     try { var pdf = await openPdf(bytes); if (viewer !== v) { pdf.close(); return; } v.pdf = pdf; await draw(); }
     catch (e) { if (viewer === v) { v.body.replaceChildren(el("p", { className: "muted", textContent: "This file could not be shown: " + e.message + "." })); } }
   }
+  /** The marked words of a scan, as parts of the page. */
+  function scanBoxes(words, from, length) { var pos = 0, out = []; (words || []).forEach(function (w) { if (length && pos + w.len > from && pos < from + length) { out.push(w.box); } pos += w.text.length; }); return out.slice(0, 400); }
   function showFile(f, at, length) {
     if (!/\.pdf$/i.test(f.name)) { showText(f.name, f.text || "", at || 0, length || 0); return; }
-    var before = (f.text || "").slice(0, at || 0), cut = before.lastIndexOf("\f"); showPdf(f.name, f.bytes, before.split("\f").length, cut < 0 ? before.length : before.length - cut - 2, length || 0);
+    var before = (f.text || "").slice(0, at || 0), cut = before.lastIndexOf("\f"); showPdf(f.name, f.bytes, before.split("\f").length, cut < 0 ? before.length : before.length - cut - 2, length || 0, f.scan && scanBoxes(f.scan[before.split("\f").length], cut < 0 ? before.length : before.length - cut - 2, length || 0));
   }
   /** Opens the place where a value was found. Returns null when there is nothing to open. */
   function sourceOf(x, mail, a) {
@@ -920,14 +956,16 @@
     TOPICS.forEach(function (t) { var m = t[2] === PTO ? t[1].exec(text) : null; if (m && (!first || m.index < first.at)) { first = { at: m.index, name: t[0] }; } }); return first ? ", mentions " + first.name.toLowerCase() : "";
   }
   function isInvoice(name) { var k = fileKind(name); return /(?:^|[ _-])nota(?:[ _.-]|$)/i.test(name) || (!!k && k.type === "Invoice"); }
-  function attachmentRow(item, att, mail, mySeq) {
-    var k = fileKind(att.name), nota = isInvoice(att.name);
+  function attachmentRow(item, att, mail, mySeq, agent) {
+    // House rule: everything that arrives in an email of an agent is filed as foreign agent correspondence, also a document of a patent office.
+    var k = fileKind(att.name); if (agent) { k = { type: k ? k.type : "", category: AGENT }; }
+    var nota = isInvoice(att.name);
     var open = /\.pdf$/i.test(att.name) && att.type === "file" && supports("1.8") ? async function () {
       var had = mail.read.filter(function (t) { return t.id === att.id && t.bytes; })[0], b = this; if (had) { showFile(had); return; }
       b.disabled = true; try { var bytes = await content(item, att); if (mySeq === seq) { showPdf(att.name, bytes); } } catch (e) { if (mySeq === seq) { showText(att.name, "This file could not be opened: " + e.message, 0, 0); } } b.disabled = false;
     } : null;
     var li = el("li", {}, valueNode(att.name, open), badge(att.name), tag(att.type === "item" ? "attached email" : att.type === "cloud" ? "cloud file" : size(att.size)),
-      nota ? tag("possibly an invoice", "warn") : k ? tag(k.type) : null, k && !nota && k.category !== k.type ? tag(k.category) : null);
+      nota ? tag("possibly an invoice", "warn") : k && k.type ? tag(k.type) : null, k && !nota && k.category !== k.type ? tag(k.category) : null);
     mail.read.forEach(function (t) { if (t.id === att.id) { var inside = t.name !== att.name; li.append(el("span", { className: "context" }, inside ? valueNode(t.name, t.bytes ? function () { showFile(t); } : null, "plain") : null, (inside ? ": " : "") + (t.error || "read, " + t.note + official(t.text)))); } });
     return li;
   }
@@ -959,7 +997,10 @@
     var again = el("button", { type: "button", textContent: "Try again" }); again.onclick = update;
     if (mail.bodyError) { app.append(el("div", { className: "notice", role: "status" }, el("strong", { textContent: "Incomplete: Outlook did not supply the text of this email" }), el("div", { textContent: "Only the subject and attachment names were searched. Outlook says: " + mail.bodyError }), el("div", { className: "bar" }, again))); }
     var check = claudeCheck(item, mail, a, mySeq), prompt = el("button", { type: "button", textContent: "Copy simple prompt for Copilot" }); prompt.onclick = function () { copy(PROMPT, prompt); };
-    bar.append(check.button); app.append(dl, bar, check.status);
+    // Placeholder. It does nothing yet, and says so.
+    var receipt = el("button", { type: "button", className: "later", textContent: "Acknowledge receipt", title: "Not available yet" }), later = el("p", { className: "muted", role: "status" });
+    receipt.onclick = function () { later.textContent = "Acknowledge receipt is not available yet. Nothing was sent."; };
+    bar.append(check.button, receipt); app.append(dl, bar, later, check.status);
     var asked = a.asks.map(function (x) { var li = el("li", {}, valueNode(x.value, sourceOf(x, mail, a), "ask"), badge(x.value)); x.acts.forEach(function (t) { li.append(tag(t)); }); return li; });
     if (!done) { section(a.forwarded ? "Requests in the forwarded email" : a.overview.kind === "Outgoing email" ? "Requests you sent" : "Requests", asked); }
     function shown(x) { return found(x, sourceOf(x, mail, a)); }
@@ -977,7 +1018,7 @@
     section("Publications in files", pubs.map(function (x) { var li = shown(x); var n = Numbers.find(x.value)[0], e = n && n.links.filter(function (l) { return l.id === "esp"; })[0]; li.insertBefore(el("a", { href: e ? e.url : "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }), more);
     // Outlook lists the attachments itself. In view: what it does not show, so the contents of a ZIP, a possible invoice and files that could not be read.
     function special(f) { var got = mail.read.filter(function (t) { return t.id === f.id; }); return isInvoice(f.name) || (/\.zip$/i.test(f.name) && got.length > 0) || got.some(function (t) { return t.error && !/skipped$/.test(t.error); }); }
-    function fileRow(f) { return attachmentRow(item, f, mail, mySeq); }
+    function fileRow(f) { return attachmentRow(item, f, mail, mySeq, done && mail.claude.answer.role ? mail.claude.answer.role === "Agent" : a.overview.category === AGENT); }
     var other = files.filter(function (f) { return !special(f); });
     section("Attachments to note", files.filter(special).map(fileRow)); section("Attachments", other.map(fileRow), more);
     app.append(more, el("div", { className: "bar" }, prompt), el("p", { className: "muted", textContent: (done ? "" : "Found with fixed rules, without AI. ") + "Click a value to see its source." }), check.tech);
