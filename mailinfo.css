@@ -77,9 +77,16 @@ button.primary { position: absolute; top: 5px; right: 6px; background: var(--blu
 @keyframes loading { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
 @media (prefers-reduced-motion: reduce) { .loading div { animation: none; width: 100%; opacity: .5; } }
 .card { margin-top: 8px; border: 1px solid var(--edge); border-radius: 4px; } .card section { margin: 0; padding: 6px 10px 8px; } .card section + section { border-top: 1px solid var(--line); }
-.card h2 { border: 0; padding: 0; margin: 0; } .card .meta { margin-top: 3px; }
+.card h2, .stack dt { border: 0; padding: 0; margin: 0; font-weight: 600; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.stack { grid-template-columns: minmax(0, 1fr); gap: 1px; } .stack dd { margin-bottom: 7px; } .stack dd:last-child { margin-bottom: 0; } .whole { grid-column: 1 / -1; } .card .meta { margin-top: 3px; }
 button.wanted { border: 2px solid var(--warn); font-weight: 600; } .tools > .tag { align-self: center; margin-left: 0; }
 button.later { border-style: dashed; color: var(--muted); }
 .tools > .wide { flex: 1 1 100%; min-width: 0; margin: 0; } .other > .tools { margin-top: 10px; gap: 8px 6px; }
 .ask { display: flex; gap: 6px; } .ask input { flex: 1; min-width: 0; }
 .tech label { display: block; margin-top: 10px; }
+.brand { display: flex; align-items: center; gap: 7px; padding-right: 44px; margin-bottom: 1px; font-size: 14px; color: var(--ink); } .brand img { flex: none; }
+/* A narrow panel: labels above their values, a thinner frame. */
+@media (max-width: 290px) {
+  .meta { grid-template-columns: minmax(0, 1fr); gap: 0; } .meta dd { margin-bottom: 5px; } .meta dt:empty { display: none; } #app { padding: 5px 6px 16px; } .card section { padding: 5px 7px 6px; } .claude { padding: 5px 7px; }
+  [data-look=epc] body, [data-look=epc] .viewer { inset: 4px; } button.primary { position: static; margin: 4px 0 2px; } .claude.action .steps li:first-child strong { padding-right: 0; } .ask { flex-wrap: wrap; } .links a, li .links a { margin-right: 7px; }
+}
