@@ -5,17 +5,18 @@
  *  - One exception, only after a click on "Check with AI": this email, the text of its attachments and the found data go to the
  *    Power Automate flow that the user connected, and from there to a scheduled task of Claude. Files themselves are not sent. The flow address is typed in by the user and kept in the
  *    browser storage of this computer until the user removes it. It is never part of this code.
- *  - Attachments are read or opened only after a click, inside this panel.
+ *  - Attachments are read when an email is opened, on this computer. They are not sent anywhere by that.
  *  - A found value opens its source in this panel. Outlook does not let an add-in with read permission mark the message itself.
  *  - Sources can open in a second Outlook window of this same website. The text goes there through Outlook itself, not over the internet.
  *  - Copilot is not contacted. The panel only offers a prompt to copy.
  *  - Register links open only after a click, in the browser. The register then receives the patent number and nothing else.
- *  - Nothing from an email is stored. Everything disappears when another email is selected.
+ *  - The answer of a check and the text of a scan are kept in the browser storage of this computer for 7 days, so that they are still there
+ *    when the user comes back to an email. "Delete saved results" removes them at once.
  *  - References, numbers and dates are found with fixed patterns. They are candidates, not conclusions. Deadlines are never calculated.
  */
 (function () {
   "use strict";
-  var VERSION = "1.10.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
+  var VERSION = "1.12.0", START_LIMIT = 15000, MAX_ZIP = 25 * 1024 * 1024, MAX_TEXT = 300000, MAX_PAGES = 30, MAX_FILES = 20;
   var app = document.getElementById("app"), seq = 0, live = false;
 
   /* ---------- Patent numbers: one standard form and the form that each register expects. Tested on 29-12-2026. ---------- */
@@ -360,6 +361,17 @@
     });
   }
 
+  /** The language of a file, when that is not Dutch or English. By script, or by counting small words. Empty when unclear. */
+  var SMALL = { "": /\b(?:the|and|of|for|with|you|your|this|please|is|het|een|van|voor|niet|met|wij|uw|deze|de)\b/gi, German: /\b(?:der|die|das|und|ist|nicht|mit|f\u00fcr|wird|von|den|dem|eine[rnms]?|zu)\b/gi, French: /\b(?:le|la|les|des|et|est|une|pour|dans|vous|votre|sur|du|par|au)\b/gi, Spanish: /\b(?:el|los|las|una|para|por|del|con|que|se|su|al|y|es)\b/gi, Italian: /\b(?:il|gli|una|per|della|del|che|con|di|si|sono|la|nel|e)\b/gi, Portuguese: /\b(?:os|as|uma|para|por|do|da|dos|com|que|n\u00e3o|ao|e|em)\b/gi, Polish: /(?:^|\s)(?:nie|jest|oraz|dla|przez|na|do|si\u0119|kt\u00f3ry|od|po|w|z|i)(?=\s)/gi };
+  function foreignLanguage(text) {
+    var t = String(text).slice(0, 20000), letters = (t.match(/\p{L}/gu) || []).length; if (letters < 20) { return ""; }
+    function part(x) { return (t.match(x) || []).length / letters; }
+    if (part(/[\u3040-\u30ff]/g) > 0.05) { return "Japanese"; } if (part(/[\uac00-\ud7af]/g) > 0.1) { return "Korean"; } if (part(/[\u3400-\u9fff]/g) > 0.1) { return "Chinese"; } if (part(/[\u0400-\u04ff]/g) > 0.3) { return "Cyrillic script"; } if (part(/[\u0600-\u06ff]/g) > 0.3) { return "Arabic script"; } if (part(/[^\u0000-\u024f\u1e00-\u1eff]/g) > 0.3) { return "another script"; }
+    var best = "", most = (t.match(SMALL[""]) || []).length * 1.2; Object.keys(SMALL).forEach(function (k) { var n = k ? (t.match(SMALL[k]) || []).length : 0; if (n >= 5 && n > most) { most = n; best = k; } }); return best;
+  }
+  /** Counts small words. Only used for the language of the acknowledgement when the answer of the AI does not name one. */
+  function isDutch(t) { function n(x) { return (t.match(x) || []).length; } return n(/\b(?:de|het|een|en|van|voor|niet|met|wij|uw|deze|bijgaand|graag|geachte|beste|groet|bijgevoegd|is er|aan)\b/gi) > n(/\b(?:the|a|and|of|for|not|with|we|you|your|this|please|dear|regards|enclosed|attached|to)\b/gi); }
+
   function analyse(mail) {
     var body = tidyBody(mail.body || ""), parts = splitQuoted(body), sp = speaker(mail, parts), post = sp.forwarded ? null : findPostItem(mail.subject || "", parts.own);
     var spoken = [{ where: "subject", text: (mail.subject || "").replace(/_/g, " ") }, { where: "message", text: parts.own, base: 0 }].concat(sp.forwarded ? [{ where: "forwarded email", text: sp.text, base: Math.max(0, body.indexOf(sp.text, parts.own.length)) }] : []);
@@ -377,7 +389,7 @@
     var named = ownRefs.some(function (r) { return !r.file && !r.earlier; }); ownRefs.forEach(function (r) { r.warn = named && r.file ? "not named in the email" : ""; });
     return { ownRefs: ownRefs, otherRefs: collect(everything, findOtherRefs), numbers: collect(everything, findNumbers).filter(function (n) { return !n.file || /^(?:PCT|EP|US|National) application$/.test(n.label); }),
       dates: dates, topics: collect(src, findTopics), asks: asks, forwarded: sp.forwarded, post: post, facts: collect(spoken.concat(files), findLabelled).concat(collect(files, findTabled)).filter(function (x, i, l) { return !x.table || !l.some(function (y) { return !y.table && y.label === x.label; }); }), periods: collect(spoken.concat(files), findPeriods).slice(0, 12),
-      publications: collect(files, findPublications).slice(0, 60), overview: view, body: body, locate: locate, missing: !!mail.bodyError };
+      publications: collect(files, findPublications).slice(0, 60), dutch: isDutch(sp.text.length > 40 ? sp.text : body), overview: view, body: body, locate: locate, missing: !!mail.bodyError };
   }
 
   /* ---------- Copilot: one simple prompt to copy, about the email itself and not its attachments ---------- */
@@ -392,7 +404,7 @@
     "Let op: alleen bij tegenstrijdigheden of iets dat onduidelijk is", "",
     "Beschrijf alleen wat er staat. Geef geen advies en reken geen termijnen uit."].join("\n");
 
-  function bare(t) { return String(t).toUpperCase().split(/\s+/).map(function (w) { return w.replace(/[^A-Z0-9]/g, ""); }).join(" "); }
+  function bare(t) { return String(t).normalize("NFKC").toUpperCase().split(/\s+/).map(function (w) { return w.replace(/[^\p{L}\p{M}\p{N}]/gu, ""); }).join(" "); }
 
   /* ---------- ZIP contents, read locally from the file index ---------- */
 
@@ -427,49 +439,74 @@
 
   var pdfReader = null;
   /** Opens a PDF in memory. A copy goes to the reader, because the reader keeps what it gets. */
+  var charTables = null;
   async function openPdf(bytes) {
     var here = new URL("pdf/", document.baseURI).href, lib;
     if (!pdfReader) { pdfReader = import("./pdf/pdf.min.mjs").then(function (l) { l.GlobalWorkerOptions.workerSrc = here + "pdf.worker.min.mjs"; return l; }); pdfReader.catch(function () { pdfReader = null; }); }
     try { lib = await pdfReader; } catch (e) { throw new Error("the PDF reader could not be loaded"); }
-    var task = lib.getDocument({ data: bytes.slice(), wasmUrl: here });
+    // Chinese, Japanese and Korean files can need tables that say which character a code stands for. All tables are in one file, fetched when needed.
+    function Tables() {}
+    Tables.prototype.fetch = async function (x) {
+      if (x.kind !== "cMapUrl") { var f = await fetch(here + x.filename); if (!f.ok) { throw new Error(x.filename); } return new Uint8Array(await f.arrayBuffer()); }
+      if (!charTables) { charTables = fetch(here + "cmaps.json").then(function (q) { if (!q.ok) { throw new Error("cmaps.json"); } return q.json(); }); charTables.catch(function () { charTables = null; }); }
+      var t = (await charTables)[x.filename.replace(/(?:\.bcmap)?$/, ".bcmap")]; if (!t) { throw new Error(x.filename); } return Uint8Array.from(atob(t), function (c) { return c.charCodeAt(0); });
+    };
+    var task = lib.getDocument({ data: bytes.slice(), wasmUrl: here, cMapUrl: here, cMapPacked: true, BinaryDataFactory: Tables });
     try { return { doc: await task.promise, close: function () { task.destroy(); } }; } catch (e) { task.destroy(); throw new Error(e && e.name === "PasswordException" ? "password protected" : "not a readable PDF"); }
   }
   async function pageItems(doc, n) { return (await (await doc.getPage(n)).getTextContent()).items.map(function (x) { return { text: (x.str || "") + (x.hasEOL ? "\n" : ""), len: (x.str || "").length, t: x.transform, w: x.width, h: x.height }; }); }
   /* Pages without text are scans. They are read on this computer with Tesseract, so the page image goes nowhere. */
-  var MAX_SCAN = 15, scanReader = null;
+  var MAX_SCAN = 15;
   /** An EP&C reference has a fixed form, so a letter O that OCR saw between its digits is a zero. Nothing else is repaired. */
   function scanWord(t) { return t.replace(/^(\W*P)([\dOoIl]{5})([A-Z]{2})([\dOoIl]{2})(?![A-Za-z\d])/, function (m, p, a, c, b) { function n(x) { return x.replace(/[Oo]/g, "0").replace(/[Il]/g, "1"); } return /\d{2}/.test(a) ? p + n(a) + c + n(b) : m; }); }
-  async function scanPages(doc, pages, tell, alive) {
-    var here = new URL("ocr/", document.baseURI).href, lib, worker, out = {};
-    if (!scanReader) { scanReader = import("./ocr/tesseract.esm.min.js"); scanReader.catch(function () { scanReader = null; }); }
-    lib = await scanReader; lib = lib.default || lib;
-    worker = await lib.createWorker("eng", 1, { workerPath: here + "worker.min.js", corePath: here + "tesseract-core-simd-lstm.wasm.js", langPath: here.replace(/\/$/, ""), workerBlobURL: false, gzip: true, cacheMethod: "none", errorHandler: function () {} });
-    try {
-      for (var i = 0; i < pages.length && alive(); i++) {
-        tell("Reading scan, page " + (i + 1) + " of " + pages.length);
-        var pg = await doc.getPage(pages[i]), one = pg.getViewport({ scale: 1 }), view = pg.getViewport({ scale: Math.min(4, 2200 / Math.max(one.width, one.height)) * 1.15 }), canvas = el("canvas", { width: Math.floor(view.width), height: Math.floor(view.height) });
+  /* One reader that stays ready. It takes one page at a time, and the email in view goes first. */
+  var scanner = null, turns = [], scanning = false;
+  function scanWorker() {
+    if (!scanner) {
+      var here = new URL("ocr/", document.baseURI).href;
+      scanner = import("./ocr/tesseract.esm.min.js").then(function (lib) { return (lib.default || lib).createWorker("eng", 1, { workerPath: here + "worker.min.js", corePath: here + "tesseract-core-simd-lstm.wasm.js", langPath: here.replace(/\/$/, ""), workerBlobURL: false, gzip: true, cacheMethod: "none", errorHandler: function () {} }); });
+      scanner.catch(function () { scanner = null; });
+    }
+    return scanner;
+  }
+  function takeTurn(owner, work) { return new Promise(function (ok, no) { turns.push({ owner: owner, work: work, ok: ok, no: no }); nextTurn(); }); }
+  async function nextTurn() {
+    if (scanning || !turns.length) { return; } scanning = true;
+    var i = turns.findIndex(function (t) { return t.owner && t.owner === current; }), t = turns.splice(Math.max(i, 0), 1)[0];
+    try { t.ok(await t.work()); } catch (e) { t.no(e); } scanning = false; nextTurn();
+  }
+  /** job: {tell, alive, owner, scans}. Pages that were read before come from scans. */
+  async function scanPages(doc, pages, job, id) {
+    var out = job.scans[id] = job.scans[id] || {};
+    for (var i = 0; i < pages.length && job.alive(); i++) {
+      if (out[pages[i]]) { continue; } job.tell("Reading scan, page " + (i + 1) + " of " + pages.length);
+      out[pages[i]] = await takeTurn(job.owner, async function () {
+        var worker = await scanWorker(), pg = await doc.getPage(pages[i]), one = pg.getViewport({ scale: 1 }), view = pg.getViewport({ scale: Math.min(4, 2200 / Math.max(one.width, one.height)) * 1.15 }), canvas = el("canvas", { width: Math.floor(view.width), height: Math.floor(view.height) });
         await pg.render({ canvas: canvas, viewport: view }).promise;
         var words = [], got = (await worker.recognize(canvas, {}, { blocks: true, text: false })).data;
         (got.blocks || []).forEach(function (b) { b.paragraphs.forEach(function (q) { q.lines.forEach(function (l) {
           var good = l.words.filter(function (w) { return w.confidence > 20 && w.text.trim(); });
-          good.forEach(function (w, n) { words.push({ text: scanWord(w.text) + (n < good.length - 1 ? " " : "\n"), len: w.text.length, box: [w.bbox.x0 / canvas.width, w.bbox.y0 / canvas.height, w.bbox.x1 / canvas.width, w.bbox.y1 / canvas.height] }); });
+          good.forEach(function (w, n) { words.push({ text: scanWord(w.text) + (n < good.length - 1 ? " " : "\n"), len: w.text.length, sure: Math.round(w.confidence), box: [w.bbox.x0 / canvas.width, w.bbox.y0 / canvas.height, w.bbox.x1 / canvas.width, w.bbox.y1 / canvas.height] }); });
         }); if (words.length) { words[words.length - 1].text += "\n"; } }); });
-        out[pages[i]] = words; canvas.width = canvas.height = 0;
-      }
-    } finally { worker.terminate(); }
+        canvas.width = canvas.height = 0; return words;
+      });
+    }
     return out;
   }
-  async function pdfText(bytes, tell, alive) {
+  async function pdfText(name, bytes, job) {
     var pdf = await openPdf(bytes), total = pdf.doc.numPages, n = Math.min(total, MAX_PAGES), pages = [], empty = [], scan = null, why = "", read = 0;
     try {
       for (var i = 1; i <= n; i++) { pages[i] = (await pageItems(pdf.doc, i)).map(function (x) { return x.text; }).join(""); if (pages[i].replace(/\s/g, "").length < 25) { empty.push(i); } }
       // One empty page in a letter is no scan. Half of the pages is.
       if (empty.length * 2 >= n) {
-        try { scan = await scanPages(pdf.doc, empty.slice(0, MAX_SCAN), tell || function () {}, alive || function () { return true; }); } catch (e) { why = "scan, text recognition did not start"; }
+        try { scan = await scanPages(pdf.doc, empty.slice(0, MAX_SCAN), job, name + "|" + bytes.length); } catch (e) { why = "scan, text recognition did not start"; }
         Object.keys(scan || {}).forEach(function (k) { read++; pages[k] = scan[k].map(function (w) { return w.text; }).join(""); });
       }
     } finally { pdf.close(); }
-    return { text: pages.slice(1).map(function (t) { return t + "\f\n"; }).join(""), scan: scan, why: why, note: scan ? "scan, " + read + " of " + total + " pages read with OCR" : total > n ? "first " + n + " of " + total + " pages" : total + (total === 1 ? " page" : " pages") };
+    // The reader for scans knows English letters. Other scripts give nonsense with low scores.
+    var sure = []; Object.keys(scan || {}).forEach(function (k) { scan[k].forEach(function (w) { sure.push(w.sure === undefined ? 90 : w.sure); }); }); sure.sort(function (x, y) { return x - y; });
+    var vague = sure.length > 0 && sure[Math.floor(sure.length / 2)] < 60;
+    return { vague: vague, text: pages.slice(1).map(function (t) { return t + "\f\n"; }).join(""), scan: scan, why: why, note: scan ? "scan, " + read + " of " + total + " pages read with OCR" : total > n ? "first " + n + " of " + total + " pages" : total + (total === 1 ? " page" : " pages") };
   }
   async function wordText(bytes) {
     var f = listZip(bytes).filter(function (x) { return x.name === "word/document.xml"; })[0]; if (!f) { throw new Error("not a readable Word file"); }
@@ -478,37 +515,100 @@
     return { text: out, note: "Word" };
   }
   /** Reads one file, or every PDF and Word file in a ZIP. Returns [{name, text, note} or {name, error}]. */
-  async function readFile(name, bytes, room, tell, alive) {
+  async function readFile(name, bytes, room, job) {
+    job = job || { tell: function () {}, alive: function () { return true; }, owner: null, scans: {} };
     if (/\.zip$/i.test(name)) {
       var out = [], index = listZip(bytes), list = index.filter(function (f) { return /\.(pdf|docx)$/i.test(f.name); }), rest = index.filter(function (f) { return list.indexOf(f) < 0; });
       for (var i = 0; i < list.length; i++) {
         var inner = list[i].name; if (out.length >= room) { out.push({ name: name, error: (list.length - i) + " more file(s), limit reached" }); break; }
-        try { skipped(inner); out = out.concat(await readFile(inner, await unzip(bytes, list[i]), 1, tell, alive)); } catch (e) { out.push({ name: inner, error: e.message }); }
+        try { skipped(inner); out = out.concat(await readFile(inner, await unzip(bytes, list[i]), 1, job)); } catch (e) { out.push({ name: inner, error: e.message }); }
       }
       if (rest.length) { out.push({ name: name, error: "also inside, other file types: " + rest.slice(0, 20).map(function (f) { return f.name; }).join(", ") + (rest.length > 20 ? " and " + (rest.length - 20) + " more" : "") }); }
       return out.length ? out : [{ name: name, error: "empty ZIP" }];
     }
-    var r = await (/\.pdf$/i.test(name) ? pdfText(bytes, tell, alive) : wordText(bytes)), text = r.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a position in the text stays a position in the file.
+    var r = await (/\.pdf$/i.test(name) ? pdfText(name, bytes, job) : wordText(bytes)), text = r.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a position in the text stays a position in the file.
+    if (r.vague) { return [{ name: name.split("/").pop(), error: "scan, not readable with OCR, perhaps another language", bytes: bytes }]; }
     if (text.replace(/\s/g, "").length < 40) { return [{ name: name.split("/").pop(), error: r.scan ? "scan, no text found with OCR" : "no readable text, probably a scan" + (r.why ? ", OCR did not start" : ""), bytes: bytes }]; }
-    return [{ name: name.split("/").pop(), text: text, note: r.note, bytes: bytes, scan: r.scan || null }];
+    return [{ name: name.split("/").pop(), text: text, note: r.note, bytes: bytes, scan: r.scan || null, language: foreignLanguage(text) }];
   }
   // Claims, descriptions, drawings and cited publications hold nothing that this panel looks for.
   function skipped(name) { var k = fileKind(name.split("/").pop()); if (k && /^(?:Text|Drawings|Literature)$/.test(k.category)) { throw new Error(k.type.toLowerCase() + ", skipped"); } }
   function routineFile(name) { var k = fileKind(name.split("/").pop()); return !!k && /^(?:Text|Drawings|Literature)$/.test(k.category); }
   function readable(a) { return !a.inline && a.type === "file" && /\.(pdf|docx|zip)$/i.test(a.name); }
 
-  async function readAttachments(item, mail, progress, alive) {
-    var out = [], list = mail.attachments.filter(readable);
-    for (var i = 0; i < list.length && alive(); i++) {
-      var a = list[i]; progress("Reading " + (i + 1) + " of " + list.length);
+  /* ---------- What is kept on this computer: answers of checks and the text of scans, for 7 days ---------- */
+
+  var KEEP_DAYS = 7, Saved = (function () {
+    var db = null;
+    function open() {
+      if (!db) {
+        db = new Promise(function (ok, no) {
+          var q = indexedDB.open("epc-mail-info", 1); q.onupgradeneeded = function () { q.result.createObjectStore("checks", { keyPath: "key" }); }; q.onerror = q.onblocked = function () { no(q.error || new Error("blocked")); };
+          q.onsuccess = function () { ok(q.result); };
+        }).then(function (d) {
+          var old = Date.now() - KEEP_DAYS * 864e5, c = d.transaction("checks", "readwrite").objectStore("checks").openCursor(); c.onsuccess = function () { if (c.result) { if (!(c.result.value.at > old)) { c.result.delete(); } c.result.continue(); } }; return d;
+        });
+      }
+      return db;
+    }
+    // Without storage the panel works as usual, but forgets.
+    async function run(mode, work) { try { var d = await open(); return await new Promise(function (ok, no) { var t = d.transaction("checks", mode), q = work(t.objectStore("checks")); t.oncomplete = function () { ok(q.result); }; t.onerror = t.onabort = function () { no(t.error); }; }); } catch (e) { return null; } }
+    return {
+      get: async function (key) { var x = key && await run("readonly", function (s) { return s.get(key); }); return x && x.at > Date.now() - KEEP_DAYS * 864e5 ? x : null; },
+      put: function (x) { return x.key ? run("readwrite", function (s) { return s.put(x); }) : null; },
+      clear: function () { return run("readwrite", function (s) { return s.clear(); }); }
+    };
+  })();
+
+  /* ---------- One case per email. Work goes on when the user looks at another email. ---------- */
+
+  var cases = new Map(), current = null, MAX_CASES = 8;
+  function tellCase(c, text) { c.status = text; if (current === c && c.show) { c.show(text); } }
+  function saveCase(c) { if (!c.forgotten) { Saved.put({ key: c.key, at: Date.now(), claude: c.mail.claude || null, scans: c.scans }); } }
+  function refresh(c) { if (current !== c) { return; } if (viewer || app.querySelector(".claude input")) { c.dirty = true; return; } render(c); }
+  /** Gets the files from Outlook. That only works while the email is in view, so it stops when the user leaves and goes on when he comes back. */
+  async function loadFiles(c, list) {
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i]; if (c.got[a.id]) { continue; } if (current !== c) { return false; }
+      tellCase(c, "Reading attachments");
       try {
-        skipped(a.name);
-        if (a.size > MAX_ZIP) { throw new Error("larger than 25 MB"); }
-        if (out.length >= MAX_FILES) { throw new Error("limit of " + MAX_FILES + " files reached"); }
-        var got = await readFile(a.name, await content(item, a), MAX_FILES - out.length, progress, alive); got.forEach(function (g) { g.id = a.id; }); out = out.concat(got);
+        skipped(a.name); if (a.size > MAX_ZIP) { throw new Error("larger than 25 MB"); }
+        var gone = new Promise(function (ok, no) { c.leave = function () { no(new Error("left")); }; });
+        try { c.got[a.id] = { bytes: await Promise.race([content(c.item, a), gone]) }; } catch (e) { if (current !== c) { return false; } c.failed = true; throw e; }
+      } catch (e) { c.got[a.id] = { error: e.message }; }
+    }
+    return true;
+  }
+  async function readFiles(c, list) {
+    var out = [], job = { owner: c, scans: c.scans, alive: function () { return !c.dropped; }, tell: function (t) { tellCase(c, t); } }, before = JSON.stringify(Object.keys(c.scans));
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i], g = c.got[a.id];
+      try {
+        if (g.error) { throw new Error(g.error); } if (out.length >= MAX_FILES) { throw new Error("limit of " + MAX_FILES + " files reached"); }
+        var got = await readFile(a.name, g.bytes, MAX_FILES - out.length, job); got.forEach(function (x) { x.id = a.id; }); out = out.concat(got);
       } catch (e) { out.push({ name: a.name, id: a.id, error: e.message }); }
     }
-    return out;
+    c.mail.read = out; c.mail.texts = out.filter(function (x) { return !x.error; }); c.got = {}; c.read = true; if (JSON.stringify(Object.keys(c.scans)) !== before) { saveCase(c); }
+  }
+  async function checkCase(c) {
+    var mail = c.mail, a = analyse(mail), list = claims(a), msg = buildContent(mail, a, list), from = Date.now();
+    tellCase(c, "AI is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". Usually less than a minute.");
+    var answer = await askClaude(msg.content);
+    mail.claude = { answer: answer, list: list, left: msg.left, cut: msg.cut, part: msg.cut.concat(mail.read.map(function (f) { return f.name; }).filter(function (n) { return msg.sent.indexOf(n) < 0; })), sent: msg.sent, time: Math.round((Date.now() - from) / 1000), at: Date.now() };
+    c.forgotten = false; saveCase(c);
+  }
+  async function work(c) {
+    if (c.working) { return; } c.working = true; c.since = Date.now();
+    try {
+      if (!c.read) {
+        // Who only clicks through a list of emails does not start anything.
+        if (!c.asked && !c.mail.claude) { await new Promise(function (go) { setTimeout(go, 500); }); }
+        var list = c.mail.attachments.filter(readable);
+        do { if (current !== c) { return; } } while (!(await loadFiles(c, list)));
+        await readFiles(c, list); if (!c.asked) { c.status = ""; refresh(c); }
+      }
+      while (c.asked && !c.dropped) { c.since = c.since || Date.now(); c.mail.claudeError = ""; try { await checkCase(c); } catch (e) { c.mail.claudeError = String(e.message || e); } c.asked = false; c.status = ""; refresh(c); }
+    } finally { c.working = false; c.status = ""; }
   }
 
   /* ---------- Outlook access ---------- */
@@ -602,17 +702,17 @@
   /** The message for Claude, text only: email, text of attachments, found data. The instruction itself is in the scheduled task. Returns {content, sent, left, cut}. */
   function buildContent(mail, a, list) {
     var head = "EMAIL\nSubject: " + mail.subject + "\nFrom: " + person(mail.from) + "\nTo: " + fit((mail.to || []).map(person).join("; "), 1000) + "\nReceived: " + when(mail.received || mail.created) + "\n\n", data = "DATA FOUND BY THE PROGRAM\n" + JSON.stringify(list);
-    var left = [], cut = [], files = mail.read.filter(function (f) { if (!f.text) { left.push(f.name + ": " + f.error); } return f.text; }).map(function (f) { return { name: f.name, scan: !!f.scan, text: f.text.replace(/[ \t]+/g, " ").replace(/\s*[\n\f]\s*/g, "\n").trim() }; });
+    var left = [], cut = [], files = mail.read.filter(function (f) { if (!f.text) { left.push(f.name + ": " + f.error); } return f.text; }).map(function (f) { return { name: f.name, scan: !!f.scan, language: f.language || "", text: f.text.replace(/[ \t]+/g, " ").replace(/\s*[\n\f]\s*/g, "\n").trim() }; });
     mail.attachments.forEach(function (x) { if (!x.inline && !readable(x)) { left.push(x.name + ": this file type is not read"); } });
     // The email goes first. The attachments share the rest: small ones go whole, long ones are cut.
-    var room = MAX_SEND - 3000 - sentLength(head) - sentLength(data), need = files.reduce(function (n, f) { return n + sentLength(f.text) + sentLength(f.name) + 280; }, 0), body = fit(a.body, Math.max(room - need, Math.floor(room * 0.6))); if (body !== a.body) { cut.push("email"); } room -= sentLength(body);
+    var room = MAX_SEND - 3000 - sentLength(head) - sentLength(data), need = files.reduce(function (n, f) { return n + sentLength(f.text) + sentLength(f.name) + 350; }, 0), body = fit(a.body, Math.max(room - need, Math.floor(room * 0.6))); if (body !== a.body) { cut.push("email"); } room -= sentLength(body);
     files.slice().sort(function (x, y) { return sentLength(x.text) - sentLength(y.text); }).forEach(function (f, i) {
-      var share = Math.floor(room / (files.length - i)) - 280 - sentLength(f.name), t = share < 400 ? "" : fit(f.text, share);
+      var share = Math.floor(room / (files.length - i)) - 350 - sentLength(f.name), t = share < 400 ? "" : fit(f.text, share);
       if (!t) { f.text = ""; left.push(f.name + ": no room left"); return; }
-      if (t !== f.text) { cut.push(f.name); } f.text = t; room -= sentLength(t) + sentLength(f.name) + 280;
+      if (t !== f.text) { cut.push(f.name); } f.text = t; room -= sentLength(t) + sentLength(f.name) + 350;
     });
     files = files.filter(function (f) { return f.text; });
-    var content = [{ type: "text", text: head + body }].concat(files.map(function (f) { return { type: "text", text: "ATTACHMENT: " + f.name + (f.scan ? "\nThis is a scan, read with OCR. Single characters can be wrong. Quote it as it stands here." : "") + "\n\n" + f.text }; }));
+    var content = [{ type: "text", text: head + body }].concat(files.map(function (f) { return { type: "text", text: "ATTACHMENT: " + f.name + (f.scan ? "\nThis is a scan, read with OCR. Single characters can be wrong. Quote it as it stands here." : "") + (f.language ? "\nNot in Dutch or English, according to the program: " + f.language + "." : "") + "\n\n" + f.text }; }));
     content.push({ type: "text", text: (left.length ? "Attachments that you do not get: " + fit(left.join("; "), 1500) + "\n\n" : "") + (cut.length ? "Only the first part is included of: " + fit(cut.join("; "), 1000) + "\n\n" : "") + data });
     return { content: content, sent: files.map(function (f) { return f.name; }), left: left, cut: cut };
   }
@@ -635,7 +735,7 @@
   /** Takes over only the agreed fields, as text. */
   function cleanAnswer(d) {
     function t(v) { return typeof v === "string" ? v.trim().slice(0, 2000) : ""; } if (!d || !Array.isArray(d.items)) { throw new Error("form"); }
-    return { role: ROLE.test(t(d.role)) ? t(d.role) : "", type: TYPES[t(d.type)] ? t(d.type) : "", samenvatting: t(d.samenvatting), document: t(d.document), gevraagd: t(d.gevraagd), let_op: t(d.let_op), evidence: (Array.isArray(d.evidence) ? d.evidence : []).slice(0, 40).map(function (x) { x = x || {}; return { of: t(x["for"]).toLowerCase(), quote: t(x.quote), source: t(x.source) }; }).filter(function (x) { return x.of && x.quote; }), unread: Array.isArray(d.unread) ? d.unread.map(t).filter(Boolean) : [],
+    return { language: /^(?:nl|en|other)$/.test(t(d.language)) ? t(d.language) : "", role: ROLE.test(t(d.role)) ? t(d.role) : "", type: TYPES[t(d.type)] ? t(d.type) : "", samenvatting: t(d.samenvatting), document: t(d.document), gevraagd: t(d.gevraagd), let_op: t(d.let_op), evidence: (Array.isArray(d.evidence) ? d.evidence : []).slice(0, 40).map(function (x) { x = x || {}; return { of: t(x["for"]).toLowerCase(), quote: t(x.quote), source: t(x.source) }; }).filter(function (x) { return x.of && x.quote; }), foreign: Array.isArray(d.foreign) ? d.foreign.slice(0, 20).map(function (x) { x = x || {}; return { source: t(x.source), language: t(x.language).slice(0, 40), relevant: t(x.relevant), quote: t(x.quote) }; }).filter(function (x) { return x.source; }) : [], unread: Array.isArray(d.unread) ? d.unread.map(t).filter(Boolean) : [],
       items: d.items.slice(0, 200).map(function (x) { return { id: t(x.id), field: t(x.field), verdict: t(x.verdict), value: t(x.value), quote: t(x.quote), source: t(x.source), reason: t(x.reason) }; }).filter(function (x) { return x.value && /^(?:confirmed|corrected|not_supported|added)$/.test(x.verdict); }) };
   }
 
@@ -643,20 +743,25 @@
   function lookUp(quote, source, mail, a) {
     function tight(t) { return bare(t).replace(/ /g, ""); }
     var key = tight(quote), head = "Subject: " + (mail.subject || "") + "\nFrom: " + person(mail.from || {}) + "\n\n", texts = [{ name: "email", text: head + a.body }].concat(mail.read.filter(function (f) { return f.text; }).map(function (f) { return { name: f.name, text: f.text, file: f }; }));
-    if (key.length < 4) { return { state: "missing" }; }
+    if (key.length < (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(key) ? 2 : 4)) { return { state: "missing" }; }
     texts.sort(function (x, y) { return (y.name === source ? 1 : 0) - (x.name === source ? 1 : 0); });
     for (var i = 0; i < texts.length; i++) {
       var x = texts[i]; if (tight(x.text).indexOf(key) < 0) { continue; }
       // Line breaks and spaces may differ between the file and the quote.
-      var parts = quote.split(/\s+/).filter(Boolean).map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }), m = new RegExp(parts.join("\\s+")).exec(x.text);
+      var parts = quote.split(/\s+/).filter(Boolean).map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }), m = new RegExp(parts.join("\\s+")).exec(x.text) || new RegExp(Array.from(quote.replace(/\s/g, "")).map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }).join("\\s*"), "u").exec(x.text);
       return { state: "found", where: x.name, scan: !!(x.file && x.file.scan), open: (function (x, at, n) { return function () { if (x.file) { showFile(x.file, at, n); } else { showText("Email", x.text, at, n); } }; })(x, m ? m.index : 0, m ? m[0].length : 0) };
     }
     return { state: "missing" };
   }
   /** Is the value itself in the quote? Dates and patent numbers may be written in another form. */
+  var MONTHS_ABROAD = ["janvier|enero|gennaio|janeiro|stycznia", "f\u00e9vrier|febrero|febbraio|fevereiro|lutego", "mars|marzo|mar\u00e7o|marca", "avril|abril|aprile|kwietnia", "mai|mayo|maggio|maio|maja", "juin|junio|giugno|junho|czerwca", "juillet|julio|luglio|julho|lipca", "ao\u00fbt|agosto|sierpnia", "septembre|septiembre|settembre|setembro|wrze\u015bnia", "octobre|octubre|ottobre|outubro|pa\u017adziernika", "novembre|noviembre|novembro|listopada", "d\u00e9cembre|diciembre|dicembre|dezembro|grudnia"];
+  function datesAbroad(t) {
+    var out = [], m, a = /(\d{4})\s*[\u5e74\ub144]\s*(\d{1,2})\s*[\u6708\uc6d4]\s*(\d{1,2})\s*[\u65e5\uc77c]/g; t = t.normalize("NFKC"); while ((m = a.exec(t))) { out.push(show(+m[3], +m[2], +m[1])); }
+    MONTHS_ABROAD.forEach(function (w, i) { var b = new RegExp("(\\d{1,2})(?:er|\\u00ba|\\.)?\\s+(?:de\\s+)?(?:" + w + ")\\s+(?:de(?:l)?\\s+)?(\\d{4})", "gi"); while ((m = b.exec(t))) { out.push(show(+m[1], i + 1, +m[2])); } }); return out;
+  }
   function inQuote(value, quote) {
     if (bare(quote).replace(/ /g, "").indexOf(bare(value).replace(/ /g, "")) >= 0) { return true; }
-    function dates(t) { var o = {}; findDates(t).forEach(function (d) { var m = /^Unclear: (.*) or (.*)$/.exec(d.note || ""); (m ? [m[1], m[2]] : [d.value]).forEach(function (v) { o[v] = true; }); }); return o; }
+    function dates(t) { var o = {}; findDates(t).forEach(function (d) { var m = /^Unclear: (.*) or (.*)$/.exec(d.note || ""); (m ? [m[1], m[2]] : [d.value]).forEach(function (v) { o[v] = true; }); }); datesAbroad(t).forEach(function (v) { o[v] = true; }); return o; }
     var have = dates(quote), want = value.match(/\d\d-\d\d-\d{4}/g); if (want) { return want.every(function (v) { return have[v]; }); }
     var n = Numbers.find(value)[0]; return !!n && Numbers.find(quote).some(function (q) { return q.std.replace(/ ?[ABC]\d?$/, "") === n.std.replace(/ ?[ABC]\d?$/, ""); });
   }
@@ -703,6 +808,7 @@
     if (ask.length) { out.push("Gevraagd:"); ask.forEach(function (x) { out.push("- " + x); }); }
     use.filter(function (r) { return r.field === "Deadline"; }).forEach(function (r) { out.push("Termijn: " + r.value + (r.reason ? ", " + r.reason : "") + mark(r)); });
     Object.keys(DUTCH).forEach(function (f) { var l = use.filter(function (r) { return r.field === f; }); if (l.length) { out.push(DUTCH[f] + ": " + l.map(function (r) { return r.value + mark(r); }).join(", ")); } });
+    (answer.foreign || []).filter(function (x) { return x.relevant; }).forEach(function (x) { out.push("Anderstalige bijlage " + x.source + (x.language ? " (" + x.language + ")" : "") + ": " + x.relevant); });
     if (answer.let_op) { out.push("Let op: " + answer.let_op); } return out.join("\n");
   }
 
@@ -719,6 +825,13 @@
     rows.push(ans.role ? ["Kind", ans.role + (ans.type ? ", " + ans.type.toLowerCase() : ""), a.overview.forward ? "forwarded by a colleague" : "", "", false, null, false, { tags: marks("role") }] : kind);
     if (ans.document) { rows.push(["Document", "", ans.document, "", false, null, false, { tags: marks("document") }]); }
     var ask = points(ans.gevraagd); rows.push(["Requested", "", ask.length ? "" : "nothing", "", false, null, false, { tags: ask.length ? [] : [AI], list: ask.map(function (x, i) { return { text: x, tags: marks("gevraagd " + (i + 1)) }; }) }]);
+    // Attachments in another language: what is in them, and a warning when the AI passed over one.
+    var other = (ans.foreign || []).filter(function (x) { return mail.read.some(function (f) { return f.name === x.source; }); }).map(function (x) {
+      var hit = x.relevant && x.quote ? lookUp(x.quote, x.source, mail, a) : null, tags = !x.relevant ? [AI] : hit && hit.state === "found" ? [["AI", "ai", "From AI. Click to see the source", hit.open]] : [AI].concat(hit ? [["quote not found", "bad"]] : []);
+      return { text: x.source + (x.language ? " (" + x.language + ")" : "") + ": " + (x.relevant || "niets relevants gevonden"), tags: tags };
+    });
+    mail.read.forEach(function (f) { if (f.language && !(ans.foreign || []).some(function (x) { return x.source === f.name; })) { other.push({ text: f.name + " (" + f.language + ")", tags: [["not assessed", "warn", "The AI did not say what is in this attachment"]] }); } });
+    if (other.length) { rows.push(["Other language", "", "", "", false, null, false, { tags: [], list: other }]); }
     all.forEach(function (r) { if (ORDER.indexOf(r.field) < 0) { ORDER.push(r.field); } });
     ORDER.forEach(function (f) {
       var n = 0, d = a.overview.deadline;
@@ -744,40 +857,31 @@
   }
 
   /** The button and the lines below it. */
-  function claudeCheck(item, mail, a, mySeq) {
-    var status = el("div", { className: "claude", role: "status" }), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with AI" });
+  function claudeCheck(c) {
+    var mail = c.mail, status = el("div", { className: "claude", role: "status" }), progress = el("div"), go = el("button", { type: "button", textContent: mail.claude ? "Check again" : "Check with AI", disabled: !!c.asked });
     /** A moving bar with the seconds. No percentage, because Claude does not report how far it is. */
     var busy = null;
-    function tell(t) {
-      if (!busy || !busy.box.isConnected) {
-        var since = Date.now(), b = busy = { text: el("span"), time: el("span") }, bar = el("div", { className: "loading" }, el("div")); bar.setAttribute("role", "progressbar"); bar.setAttribute("aria-label", "Checking"); b.time.setAttribute("aria-hidden", "true");
-        b.box = el("div", {}, bar, el("p", { className: "muted" }, b.text, b.time)); status.replaceChildren(b.box);
-        var clock = setInterval(function () { if (!b.box.isConnected) { clearInterval(clock); return; } b.time.textContent = " " + Math.round((Date.now() - since) / 1000) + " s"; }, 1000);
+    c.show = function (t) {
+      if (!busy) {
+        var b = busy = { text: el("span"), time: el("span") }, bar = el("div", { className: "loading" }, el("div")); bar.setAttribute("role", "progressbar"); bar.setAttribute("aria-label", "Busy"); b.time.setAttribute("aria-hidden", "true");
+        progress.replaceChildren(bar, el("p", { className: "muted" }, b.text, b.time));
+        var count = function () { b.time.textContent = " " + Math.round((Date.now() - c.since) / 1000) + " s"; }, clock = setInterval(function () { if (!progress.isConnected) { clearInterval(clock); return; } count(); }, 1000); if (Date.now() - c.since > 1500) { count(); }
       }
       busy.text.textContent = t;
-    }
-    async function run() {
-      go.disabled = true; mail.claudeError = "";
-      try {
-        // The same reading rules as the button "Read attachments": claims, descriptions, drawings and cited patents stay out.
-        if (!mail.read.length && mail.attachments.some(readable) && supports("1.8")) { var got = await readAttachments(item, mail, tell, function () { return mySeq === seq; }); if (mySeq !== seq) { return; } mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); a = analyse(mail); }
-        var list = claims(a), msg = buildContent(mail, a, list); tell("AI is reading the email" + (msg.sent.length ? " and " + msg.sent.length + (msg.sent.length > 1 ? " attachments" : " attachment") : "") + ". Usually less than a minute.");
-        var from = Date.now(), answer = await askClaude(msg.content); if (mySeq !== seq) { return; }
-        mail.claude = { answer: answer, list: list, left: msg.left, cut: msg.cut, part: msg.cut.concat(mail.read.map(function (f) { return f.name; }).filter(function (n) { return msg.sent.indexOf(n) < 0; })), sent: msg.sent, time: Math.round((Date.now() - from) / 1000) };
-      } catch (e) { if (mySeq !== seq) { return; } mail.claudeError = String(e.message || e); }
-      render(item, mail, mySeq);
-    }
+    };
+    function run() { mail.claudeError = ""; c.asked = true; c.since = Date.now(); go.disabled = true; status.replaceChildren(); c.show(c.status || "Starting"); work(c); }
     function connect() {
       var field = el("input", { type: "password", autocomplete: "off", placeholder: "https://\u2026api.powerplatform.com/\u2026", "aria-label": "Address of your flow" }), ok = el("button", { type: "button", textContent: "Connect" }), wrong = el("p", { className: "muted" });
-      ok.onclick = function () { var address = flowAddress(field.value); if (address) { ready(remember(address)); } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
+      ok.onclick = function () { var address = flowAddress(field.value); if (address) { ready(remember(address)); if (c.dirty) { render(c); } } else { wrong.textContent = "This is not an address of a Power Automate flow."; } };
       status.replaceChildren(el("p", { className: "muted", textContent: "Paste the address of your flow once. It is remembered on this computer only, until you remove it under Technical options." }), field, el("div", { className: "bar" }, ok), wrong); field.focus();
     }
     function ready(kept) { status.replaceChildren(el("p", { className: "muted" }, "Connected. " + (kept === false ? "Outlook does not let the panel remember the address. " : "") + "Check with AI sends the text of this email" + (mail.attachments.some(readable) ? " and its attachments" : "") + " to your flow.")); }
     go.onclick = function () { if (flow) { run(); } else { connect(); } };
-    if (mail.claudeError) { status.append(el("div", { className: "notice", textContent: mail.claudeError })); }
+    if (c.status) { c.show(c.status); } if (c.asked) { /* The bar says enough. */ }
+    else if (mail.claudeError) { status.append(el("div", { className: "notice", textContent: mail.claudeError })); }
     else if (mail.claude) {
-      var c = mail.claude, left = c.left.concat(c.answer.unread.filter(function (n) { return !c.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": could not be read"; })).map(function (x) { return x.split(": ")[0]; }), plainFiles = left.filter(routineFile).length; left = left.filter(function (n) { return !routineFile(n); });
-      status.append(el("p", { className: "muted" }, "Checked by AI in " + c.time + " s. Click an AI mark for its source. \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (mail.read.some(function (t) { return t.scan && t.text; }) ? "Scan = read with OCR, compare it with the page. " : "") + (plainFiles ? "Skipped: " + plainFiles + (plainFiles > 1 ? " files" : " file") + " with claims, description, drawings or cited patents. " : "") + (c.cut.length ? "Only the first part sent: " + c.cut.join(", ") + ". " : "")));
+      var k = mail.claude, left = k.left.concat(k.answer.unread.filter(function (n) { return !k.left.some(function (l) { return l.indexOf(n) === 0; }); }).map(function (n) { return n + ": could not be read"; })).map(function (x) { return x.split(": ")[0]; }), plainFiles = left.filter(routineFile).length; left = left.filter(function (n) { return !routineFile(n); });
+      status.append(el("p", { className: "muted" }, "Checked by AI in " + k.time + " s" + (k.at ? ", " + when(new Date(k.at)) : "") + ". Click an AI mark for its source. \u2713 = confirmed. " + (left.length ? "Not sent: " + left.join(", ") + ". " : "") + (mail.read.some(function (t) { return t.scan && t.text; }) ? "Scan = read with OCR, compare it with the page. " : "") + (plainFiles ? "Skipped: " + plainFiles + (plainFiles > 1 ? " files" : " file") + " with claims, description, drawings or cited patents. " : "") + (k.cut.length ? "Only the first part sent: " + k.cut.join(", ") + ". " : "")));
     } else if (flow) { ready(); }
     // Out of the way: settings that are hardly ever needed.
     var tech = el("details", { className: "more tech" }, el("summary", { textContent: "Technical options" })), state = el("p", { className: "muted" }), forget = el("button", { type: "button", textContent: "Forget flow address" });
@@ -785,19 +889,70 @@
     forget.onclick = function () { remember(""); known(); if (!mail.claude) { status.replaceChildren(); } }; tech.ontoggle = known; known();
     var both = el("input", { type: "checkbox", checked: wantsWindow() }), choice = el("label", { className: "muted", hidden: !canWindow() }, both, " Show sources in a separate window");
     both.onchange = function () { try { if (both.checked) { localStorage.removeItem(WINDOW); } else { localStorage.setItem(WINDOW, "no"); } } catch (e) { both.checked = true; } if (!both.checked) { closeWindow(); } };
-    tech.append(state, forget, el("div", {}, choice), el("p", { className: "muted", textContent: "Read-only: this panel cannot change, move or send email." }));
-    return { button: go, status: status, tech: tech };
+    var wipe = el("button", { type: "button", textContent: "Delete saved results" });
+    wipe.onclick = async function () { await Saved.clear(); cases.forEach(function (x) { x.mail.claude = null; x.scans = {}; x.forgotten = true; }); refresh(c); };
+    tech.append(state, forget, el("p", { className: "muted", textContent: "Results of checks and scans are kept on this computer for " + KEEP_DAYS + " days." }), wipe, el("div", {}, choice), el("p", { className: "muted", textContent: "Read-only: this panel cannot change, move or send email." }));
+    return { button: go, progress: progress, status: status, tech: tech };
+  }
+
+  /* ---------- Questions about this email, answered by searching. No AI: words, their translations and the found data ---------- */
+
+  // Words that mean the same, Dutch and English. The first entry of a group names the row of the info box that answers it.
+  var SAME = [["Deadline", "termijn", "termijnen", "deadline", "wanneer", "uiterlijk", "when", "due", "no later than", "time limit", "frist"], ["Costs", "kosten", "kost", "bedrag", "prijs", "taks", "taksen", "cost", "costs", "fee", "fees", "amount", "eur", "usd", "\u20ac", "$"], ["", "factuur", "facturen", "invoice", "debit note", "rechnung"], ["", "betalen", "betaling", "betaald", "pay", "paid", "payment"],
+    ["Applicant", "aanvrager", "applicant", "houder", "proprietor", "anmelder"], ["Inventor", "uitvinder", "uitvinders", "inventor", "inventors"], ["Title", "titel", "title"], ["Priority", "prioriteit", "priority"], ["Filing date", "indieningsdatum", "ingediend", "filing date", "filed"], ["Grant date", "verlening", "verleend", "grant", "granted"], ["Number", "nummer", "nummers", "aanvraagnummer", "number", "application no"], ["EP&C ref.", "referentie", "kenmerk", "dossier", "reference", "your ref"], ["Their ref.", "referentie", "kenmerk", "reference", "our ref"],
+    ["Requested", "gevraagd", "vraagt", "verzoek", "doen", "actie", "asked", "request", "requested", "please", "instructions", "instructies"], ["Kind", "afzender", "sender"], ["", "volmacht", "power of attorney", "poa", "vollmacht"], ["", "handtekening", "ondertekenen", "ondertekend", "tekenen", "sign", "signed", "signature"], ["", "verklaring", "declaration", "oath"], ["", "vertaling", "vertalingen", "vertalen", "translation", "translations", "translate"], ["", "overdracht", "assignment", "akte", "deed"], ["", "uitstel", "verlenging", "verlengen", "extension", "extend"], ["", "conclusie", "conclusies", "claim", "claims"], ["", "tekening", "tekeningen", "drawing", "drawings"], ["", "jaartaks", "instandhouding", "renewal", "annuity", "maintenance fee"], ["", "oppositie", "opposition"], ["", "bevestigen", "bevestiging", "ontvangst", "confirm", "acknowledge", "receipt"], ["", "afgewezen", "afwijzing", "geweigerd", "rejection", "rejected", "refusal", "refused"], ["", "bijlage", "bijlagen", "attachment", "attached", "enclosed"], ["", "validatie", "valideren", "validation", "validate"], ["", "eenheidsoctrooi", "eenheidswerking", "unitary"]];
+  var IDLE = /^(?:de|het|een|en|of|is|zijn|er|wat|wie|waar|welke|welk|hoe|hoeveel|moet|moeten|ik|wij|we|in|op|van|voor|aan|met|te|om|dit|deze|dat|die|staat|staan|iets|over|the|a|an|and|or|are|there|what|who|where|which|how|much|many|must|should|do|does|did|i|to|on|of|for|with|this|that|it|be|was|has|have|any|about|email|e-mail|mail)$/;
+  function wordy(w) { return w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+"); }
+  /** Returns {fields, hits: [{text, name, open, score}]}. */
+  function ask(question, mail, a) {
+    var q = question.toLowerCase().replace(/[?!,;:"\u201c\u201d]/g, " ").replace(/\.(?=\s|$)/g, " ").replace(/\s+/g, " ").trim(), fields = [], tests = [], rest = " " + q + " ";
+    SAME.forEach(function (g) {
+      var hit = g.slice(1).filter(function (w) { return (" " + q + " ").indexOf(" " + w + " ") >= 0; }); if (!hit.length) { return; } if (g[0]) { fields.push(g[0]); }
+      hit.forEach(function (w) { rest = rest.replace(" " + w + " ", "  "); }); tests.push(new RegExp("(?<![\\p{L}\\p{N}])(?:" + g.slice(1).map(wordy).join("|") + ")(?![\\p{L}])", "iu"));
+    });
+    // Two groups with the same words, such as our and their reference, count once.
+    tests = tests.filter(function (t, i) { return i === tests.findIndex(function (o) { return o.source === t.source; }); });
+    rest.split(" ").forEach(function (w) { if (w.length > 1 && !IDLE.test(w)) { tests.push(new RegExp((/^[a-z\d\u00c0-\u024f]/.test(w) ? "(?<![\\p{L}\\p{N}])" : "") + wordy(w.length > 6 && /^[a-z\u00c0-\u024f]+$/.test(w) ? w.slice(0, -2) : w), "iu")); } });
+    var texts = [{ name: "email", text: "Subject: " + (mail.subject || "") + "\n\n" + a.body }].concat(mail.read.filter(function (f) { return f.text; }).map(function (f) { return { name: f.name, text: f.text, file: f }; })), hits = [], seen = {};
+    if (tests.length) {
+      texts.forEach(function (x) {
+        // A sentence ends at a point, but not after a number or a short form such as No. or Ref.
+        var stop = /(?<!\d|\b(?:No|Nr|Mr|Mrs|Ms|Dr|Ref|Art|Appl|incl|ca|e\.g|i\.e|p|pp))[.](?=\s|$)|[!?;](?=\s|$)|[\u3002\uff01\uff1f]|\n(?![a-z(])/g, from = 0, m = {};
+        while (m && hits.length < 2000) {
+          m = stop.exec(x.text); var begin = from, t = x.text.slice(begin, m ? m.index : x.text.length); from = m ? m.index + m[0].length : 0;
+          var score = tests.filter(function (y) { return y.test(t); }).length, key = bare(t); if (!score || seen[key]) { continue; } seen[key] = true;
+          var lead = t.length - t.trimStart().length, clean = t.trim(); hits.push({ score: score, text: clean.replace(/\s+/g, " "), name: x.name, open: (function (x, at, n) { return function () { if (x.file) { showFile(x.file, at, n); } else { showText("Email", x.text, at, n); } }; })(x, begin + lead, clean.length) });
+        }
+      });
+    }
+    var best = hits.reduce(function (n, h) { return Math.max(n, h.score); }, 0); return { fields: fields, hits: hits.filter(function (h) { return h.score === best; }).slice(0, 5) };
+  }
+  function askBox(c, a, rows) {
+    var mail = c.mail, field = el("input", { type: "search", value: c.question || "", placeholder: "Ask this email, for example: kosten?", "aria-label": "Ask this email" }), go = el("button", { type: "submit", textContent: "Ask" }), out = el("div", { role: "status" }), form = el("form", { className: "ask" }, field, go);
+    function answer() {
+      c.question = field.value.trim(); if (!c.question) { out.replaceChildren(); return; }
+      var r = ask(c.question, mail, a), list = [], label = "";
+      rows.forEach(function (x) {
+        label = x[0] || label; if (r.fields.indexOf(label) < 0) { return; } var e = x[7] || {}, value = x[1] || (e.list && e.list.length ? e.list.map(function (y) { return y.text; }).join("; ") : x[2]); if (!value || /^not found$/.test(value)) { return; }
+        list.push(el("li", {}, el("span", { className: "muted", textContent: label + ": " }), valueNode(value, x[1] ? e.open || sourceOf(x[5], mail, a) : null)));
+      });
+      r.hits.forEach(function (h) { list.push(el("li", {}, valueNode(h.text.length > 220 ? h.text.slice(0, 220) + "\u2026" : h.text, h.open, "ask"), el("span", { className: "context", textContent: h.name }))); });
+      out.replaceChildren(list.length ? el("ul", {}) : el("p", { className: "muted", textContent: "Nothing found in the email or the attachments that were read." }), el("p", { className: "muted", textContent: "Found by searching, without AI." })); if (list.length) { out.firstChild.append.apply(out.firstChild, list); }
+    }
+    form.onsubmit = function (ev) { ev.preventDefault(); answer(); }; field.oninput = function () { if (!field.value) { answer(); } }; if (c.question) { answer(); }
+    return { box: el("div", {}, form, out), field: field };
   }
 
   /* ---------- Source view: the email text or the file, with the value marked ---------- */
 
   var viewer = null;
   function closeViewer() { if (viewer) { var v = viewer; viewer = null; document.removeEventListener("keydown", v.key); if (v.pdf) { v.pdf.close(); } v.box.remove(); if (v.back && v.back.isConnected) { v.back.focus(); } } }
+  function leaveViewer() { closeViewer(); if (current && current.dirty) { render(current); } }
   function openViewer(title) {
     closeViewer(); var body = el("div", { className: "vbody", tabIndex: 0 }), bar = el("div", { className: "vbar" }), back = el("button", { type: "button", textContent: child ? "Close" : "Back" });
     var v = viewer = { back: document.activeElement, bar: bar, body: body, pdf: null, box: el("div", { className: "viewer", role: "dialog", "aria-label": title }, el("div", { className: "vhead" }, back, el("strong", { textContent: title, title: title })), bar, body) };
     v.key = function (e) { if (e.key === "Escape") { leave(); } }; document.addEventListener("keydown", v.key);
-    function leave() { if (child) { Office.context.ui.messageParent("close"); } else { closeViewer(); } }
+    function leave() { if (child) { Office.context.ui.messageParent("close"); } else { leaveViewer(); } }
     back.onclick = leave; document.body.append(v.box); back.focus(); return v;
   }
   /* The second window. It shows the same view as the panel, but next to it. Outlook decides where it opens, the user can move it. */
@@ -966,24 +1121,17 @@
     } : null;
     var li = el("li", {}, valueNode(att.name, open), badge(att.name), tag(att.type === "item" ? "attached email" : att.type === "cloud" ? "cloud file" : size(att.size)),
       nota ? tag("possibly an invoice", "warn") : k && k.type ? tag(k.type) : null, k && !nota && k.category !== k.type ? tag(k.category) : null);
-    mail.read.forEach(function (t) { if (t.id === att.id) { var inside = t.name !== att.name; li.append(el("span", { className: "context" }, inside ? valueNode(t.name, t.bytes ? function () { showFile(t); } : null, "plain") : null, (inside ? ": " : "") + (t.error || "read, " + t.note + official(t.text)))); } });
+    mail.read.forEach(function (t) { if (t.id === att.id) { var inside = t.name !== att.name; li.append(el("span", { className: "context" }, inside ? valueNode(t.name, t.bytes ? function () { showFile(t); } : null, "plain") : null, (inside ? ": " : "") + (t.error || "read, " + (t.language ? "in " + t.language + ", " : "") + t.note + official(t.text)))); } });
     return li;
   }
 
-  function render(item, mail, mySeq) {
-    closeViewer();
-    var a = analyse(mail), done = mail.claude ? mergedRows(mail, a) : null, rows = done ? done.rows : glanceRows(a), files = mail.attachments.filter(function (x) { return !x.inline; }), can = files.filter(readable).length;
+  var REPLY = { en: "Dear recipient,\n\nWe acknowledge safe receipt of your e-mail with thanks.\n\nKind regards,", nl: "Geachte meneer, mevrouw,\n\nHartelijk dank voor uw e-mail, wij bevestigen bij deze de ontvangst.\n\nMet vriendelijke groet," };
+  function render(c) {
+    var item = c.item, mail = c.mail, mySeq = seq, was = app.querySelector(".more:not(.tech)"), tech = app.querySelector(".tech"), opened = c.drawn && was && was.open, techOpen = c.drawn && tech && tech.open; var typing = c.drawn && document.activeElement && document.activeElement.closest && document.activeElement.closest(".ask input"); if (typing) { c.question = c.question || ""; var draft = typing.value; } c.drawn = true; c.dirty = false; closeViewer();
+    // A saved check is shown when the attachments are read again, because its sources are looked up in them.
+    var a = analyse(mail), done = mail.claude && c.read ? mergedRows(mail, a) : null, rows = done ? done.rows : glanceRows(a), files = mail.attachments.filter(function (x) { return !x.inline; });
     var copyAll = el("button", { type: "button", textContent: done ? "Copy result" : "Copy all" }), bar = el("div", { className: "bar" }, copyAll), dl = el("dl", { className: "meta" });
     copyAll.onclick = function () { copy(done ? claudeText(a, mail.claude.answer, done.all) : summaryText(mail, a), copyAll); };
-    if (can && !done && supports("1.8")) {
-      var read = el("button", { type: "button", textContent: mail.read.length ? "Read attachments again" : "Read attachments (" + can + ")" });
-      read.onclick = async function () {
-        read.disabled = true;
-        var got = await readAttachments(item, mail, function (t) { read.textContent = t; }, function () { return mySeq === seq; }); if (mySeq !== seq) { return; }
-        mail.read = got; mail.texts = got.filter(function (g) { return !g.error; }); render(item, mail, mySeq);
-      };
-      bar.append(read);
-    }
     var info = el("dl", { className: "meta" });
     function row(r) {
       function mark(t) { var n = t[3] ? el("button", { type: "button", className: "tag " + t[1], textContent: t[0] }) : tag(t[0], t[1]); if (t[2]) { n.title = t[2]; } if (t[3]) { n.onclick = t[3]; } return n; }
@@ -996,11 +1144,16 @@
     app.replaceChildren(el("p", { className: "subject", textContent: mail.subject || "(no subject)" }));
     var again = el("button", { type: "button", textContent: "Try again" }); again.onclick = update;
     if (mail.bodyError) { app.append(el("div", { className: "notice", role: "status" }, el("strong", { textContent: "Incomplete: Outlook did not supply the text of this email" }), el("div", { textContent: "Only the subject and attachment names were searched. Outlook says: " + mail.bodyError }), el("div", { className: "bar" }, again))); }
-    var check = claudeCheck(item, mail, a, mySeq), prompt = el("button", { type: "button", textContent: "Copy simple prompt for Copilot" }); prompt.onclick = function () { copy(PROMPT, prompt); };
+    var check = claudeCheck(c), prompt = el("button", { type: "button", textContent: "Copy simple prompt for Copilot" }); prompt.onclick = function () { copy(PROMPT, prompt); };
+    // For now these only copy a text. The check decides which one fits: Dutch for a Dutch email, English for every other language.
+    var speaks = !done ? "" : (mail.claude.answer.language || (a.dutch ? "nl" : "en")) === "nl" ? "nl" : "en", reply = el("div", { className: "bar receipt" });
+    [["en", "Acknowledge receipt"], ["nl", "Ontvangstbevestiging"]].forEach(function (x) {
+      var b = el("button", { type: "button", textContent: x[1], lang: x[0], disabled: speaks !== x[0], title: speaks === x[0] ? "Copies the text of the acknowledgement" : speaks ? "Not the language of this email" : "Available after Check with AI" }); b.onclick = function () { copy(REPLY[x[0]], b); }; reply.append(b);
+    });
     // Placeholder. It does nothing yet, and says so.
-    var receipt = el("button", { type: "button", className: "later", textContent: "Acknowledge receipt", title: "Not available yet" }), later = el("p", { className: "muted", role: "status" });
-    receipt.onclick = function () { later.textContent = "Acknowledge receipt is not available yet. Nothing was sent."; };
-    bar.append(check.button, receipt); app.append(dl, bar, later, check.status);
+    var later = el("p", { className: "muted", role: "status" });
+    if (files.length) { var translate = el("button", { type: "button", className: "later", textContent: "Translate attachments", title: "Not available yet" }); translate.onclick = function () { later.textContent = "Translate attachments is not available yet. Nothing was sent."; }; reply.append(translate); }
+    bar.append(check.button); var asker = askBox(c, a, rows); app.append(dl, bar, reply, later, check.progress, check.status, asker.box);
     var asked = a.asks.map(function (x) { var li = el("li", {}, valueNode(x.value, sourceOf(x, mail, a), "ask"), badge(x.value)); x.acts.forEach(function (t) { li.append(tag(t)); }); return li; });
     if (!done) { section(a.forwarded ? "Requests in the forwarded email" : a.overview.kind === "Outgoing email" ? "Requests you sent" : "Requests", asked); }
     function shown(x) { return found(x, sourceOf(x, mail, a)); }
@@ -1017,21 +1170,28 @@
     if (done) { section("Requests, literally", asked, more); }
     section("Publications in files", pubs.map(function (x) { var li = shown(x); var n = Numbers.find(x.value)[0], e = n && n.links.filter(function (l) { return l.id === "esp"; })[0]; li.insertBefore(el("a", { href: e ? e.url : "https://worldwide.espacenet.com/patent/search?q=pn=" + x.value, target: "_blank", rel: "noreferrer noopener", textContent: "Espacenet" }), li.children[2]); return li; }), more);
     // Outlook lists the attachments itself. In view: what it does not show, so the contents of a ZIP, a possible invoice and files that could not be read.
-    function special(f) { var got = mail.read.filter(function (t) { return t.id === f.id; }); return isInvoice(f.name) || (/\.zip$/i.test(f.name) && got.length > 0) || got.some(function (t) { return t.error && !/skipped$/.test(t.error); }); }
+    function special(f) { var got = mail.read.filter(function (t) { return t.id === f.id; }); return isInvoice(f.name) || (/\.zip$/i.test(f.name) && got.length > 0) || got.some(function (t) { return t.language || (t.error && !/skipped$/.test(t.error)); }); }
     function fileRow(f) { return attachmentRow(item, f, mail, mySeq, done && mail.claude.answer.role ? mail.claude.answer.role === "Agent" : a.overview.category === AGENT); }
     var other = files.filter(function (f) { return !special(f); });
     section("Attachments to note", files.filter(special).map(fileRow)); section("Attachments", other.map(fileRow), more);
-    app.append(more, el("div", { className: "bar" }, prompt), el("p", { className: "muted", textContent: (done ? "" : "Found with fixed rules, without AI. ") + "Click a value to see its source." }), check.tech);
+    app.append(more, el("div", { className: "bar" }, prompt), el("p", { className: "muted", textContent: (done ? "" : "Found with fixed rules, without AI. ") + "Click a value to see its source." }), check.tech); if (typing) { asker.field.value = draft; asker.field.focus(); } if (opened) { more.open = true; } if (techOpen) { check.tech.open = true; }
   }
 
   async function update() {
-    var mySeq = ++seq, item = null; clearWindow();
+    var mySeq = ++seq, item = null, c = null; clearWindow(); if (current && current.leave) { current.leave(); } current = null;
     try { item = Office.context.mailbox.item; } catch (e) { item = null; }
     if (!item) { notice("No email selected", "Select one email to see its details."); return; }
     if (item.itemType !== "message" || typeof item.subject !== "string") { notice("Not an email", "This panel only works with emails, not with drafts or appointments."); return; }
-    app.replaceChildren(el("p", { className: "muted", role: "status", textContent: "Reading email" }));
-    try { var mail = await readMail(item); if (mySeq === seq) { render(item, mail, mySeq); } }
-    catch (e) { if (mySeq === seq) { notice("This email could not be read", String(e.message || e)); } }
+    var key = item.internetMessageId || item.itemId || ""; c = key && cases.get(key); if (c && c.mail.bodyError && !c.working) { cases.delete(key); c = null; }
+    if (!c) {
+      app.replaceChildren(el("p", { className: "muted", role: "status", textContent: "Reading email" }));
+      try { var saved = await Saved.get(key), mail = await readMail(item); } catch (e) { if (mySeq === seq) { notice("This email could not be read", String(e.message || e)); } return; }
+      if (mySeq !== seq) { return; }
+      mail.claude = saved && saved.claude; c = { key: key, mail: mail, scans: (saved && saved.scans) || {}, got: {}, read: !supports("1.8") || !mail.attachments.some(readable), status: "" };
+    }
+    c.item = item; c.drawn = false; if (c.failed && !c.working) { c.failed = false; c.read = false; c.got = {}; }
+    if (key) { cases.delete(key); cases.set(key, c); if (cases.size > MAX_CASES) { var old = Array.from(cases.values()).filter(function (x) { return x !== c && !x.asked; })[0]; if (old) { old.dropped = true; cases.delete(old.key); } } }
+    current = c; render(c); work(c);
   }
 
   async function begin(info) {
@@ -1048,6 +1208,6 @@
     setTimeout(function () { if (!live && !app.querySelector(".notice")) { notice("Outlook does not supply this email", "This is a known problem with some shared mailboxes in the installed Outlook. Open the same email in Outlook on the web and use the panel there."); } }, START_LIMIT);
     Office.onReady().then(begin);
   }
-  window.EPCMailInfo = { analyse: analyse, listZip: listZip, prompt: PROMPT, claims: claims, buildContent: buildContent, review: review, notSent: notSent, mergedRows: mergedRows, flowAddress: flowAddress, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
+  window.EPCMailInfo = { analyse: analyse, inQuote: inQuote, ask: ask, listZip: listZip, prompt: PROMPT, claims: claims, buildContent: buildContent, review: review, notSent: notSent, mergedRows: mergedRows, flowAddress: flowAddress, glanceRows: glanceRows, readFile: readFile, showFile: showFile, htmlToText: htmlToText, fileKind: fileKind, numbers: Numbers.find }; // For tests only.
   start();
 })();
