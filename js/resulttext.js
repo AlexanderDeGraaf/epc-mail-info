@@ -1,5 +1,7 @@
 /* "Copy result": the whole result of the check as Dutch text. */
 import { splitPoints } from "./check.js";
+import { editItems } from "./edits.js";
+import { partOf } from "./rows.js";
 
 const FIELDS = {
   "EP&C ref.": "EP&C-ref.",
@@ -28,13 +30,19 @@ const withReason = (value, reason) => (reason ? `${value}, ${reason}` : value);
 const list = (title, items) => (items.length ? [title, ...items.map((item) => `- ${item}`)] : []);
 
 function remark(row) {
+  if (row.changed) {
+    return " [aangepast]";
+  }
   if (row.warn) {
     return " [controleren]";
   }
   return row.proof && row.proof.scan ? " [uit scan]" : "";
 }
 
-export function resultText(answer, rows) {
+/** edits are the changes of the user. */
+export function resultText(answer, items, edits) {
+  const rows = editItems(items, edits, partOf);
+  const entries = editItems(answer.entry || [], edits, () => "entry");
   const used = rows.filter((row) => row.verdict !== "not_supported" && row.verdict !== "skipped");
   const role = ROLES[answer.role] || answer.role.replace(/^([A-Z]{2}) patent authority$/, "octrooi-instantie $1");
   const fields = Object.entries(FIELDS).flatMap(([field, name]) => {
@@ -53,7 +61,7 @@ export function resultText(answer, rows) {
       .map((x) => `Anderstalige bijlage ${x.source}${x.language ? ` (${x.language})` : ""}: ${x.relevant}`),
     ...list(
       "Invoer:",
-      (answer.entry || []).map((x) => withReason(`${x.field}: ${x.value}`, x.why)),
+      entries.map((x) => withReason(`${x.field}: ${x.value}${remark(x)}`, x.why)),
     ),
     answer.let_op && `Let op: ${answer.let_op}`,
   ]

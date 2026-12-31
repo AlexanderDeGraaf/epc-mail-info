@@ -74,7 +74,7 @@ const FILING_DOCUMENT =
 /** In a national phase sentence the PCT number only says which case it is about. */
 const isPct = (number) => /PCT/.test(number.label) || /^WO/.test(number.value);
 /** A letter speaks to us. An office action or search report tells about other dates and other patents. */
-const isLetter = (text) => /^\s*(?:dear|geachte|beste|sehr geehrte)\b/im.test(text);
+export const isLetter = (text) => /^\s*(?:dear|geachte|beste|sehr geehrte)\b/im.test(text);
 
 function referenceToUse(text) {
   const match = REF_VALUE.exec(text);

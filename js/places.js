@@ -1,10 +1,11 @@
 /* Every place where a value stands, so that the user can compare more than one source. */
 import { sourceTexts } from "./check.js";
+import { PTO, fileKind } from "./documents.js";
+import { isLetter } from "./entries.js";
 import { emailHead, openText } from "./source.js";
 import { escapeRegExp } from "./text.js";
 
-const VISIBLE = 3; // The rest comes after a click on "+2".
-const MOST = 20;
+const MOST = 200;
 
 const isDate = (value) => /\d\d-\d\d-\d{4}/.test(value);
 
@@ -33,21 +34,43 @@ function placeOfFound({ src, at, raw }, texts, mail) {
 
 const overlaps = (x, y) => x.source.name === y.source.name && x.at < y.at + y.length && y.at < x.at + x.length;
 
-/** First the quotes of the AI, then one place in every other document, then the rest. */
-function inOrder(places) {
-  const seen = new Set(places.filter((place) => place.byAI).map((place) => place.source.name));
-  const rank = (place) => {
-    if (place.byAI) {
-      return 0;
-    }
-    const isNew = !seen.has(place.source.name);
-    seen.add(place.source.name);
-    return isNew ? 1 : 2;
-  };
+// The name of a patent office at the top of a page. A letter of an agent can hold it too, but starts with "Dear".
+const OFFICE =
+  /patent (?:and trademark )?office|patentamt|office europ\u00e9en|intellectual property (?:office|organization|administration)|international bureau|international (?:search|preliminary examin)\w+ authority|octrooicentrum|rijksdienst voor ondernemend|ip australia|\u77e5\u8bc6\u4ea7\u6743\u5c40|\u7279\u8a31\u5e81|\ud2b9\ud5c8\uccad/i;
+const isOfficialPage = (page) => OFFICE.test(page.slice(0, 600)) && !isLetter(page);
+
+function pageAt(text, at) {
+  const end = text.indexOf("\f", at);
+  return text.slice(text.lastIndexOf("\f", at - 1) + 1, end < 0 ? undefined : end);
+}
+
+const KINDS = ["official document", "attachment", "letter", "email", "email heading"];
+/** How much weight a source has, as a place in KINDS. An official document counts more than a letter, and a letter more than the email. */
+function kindOf({ source, at }, mail) {
+  const { file, text } = source;
+  if (!file) {
+    return at < emailHead(mail).length ? 4 : 3;
+  }
+  const [first] = text.split("\f", 1);
+  const kind = fileKind(file.name);
+  const isReport = isLetter(first) || (!!kind && kind.type === "Reporting letter");
+  if (isOfficialPage(pageAt(text, at)) || (!isReport && (isOfficialPage(first) || (!!kind && kind.category === PTO)))) {
+    return 0;
+  }
+  return isReport ? 2 : 1;
+}
+
+/** Official documents first. Within a kind first one place in every document, then the rest. */
+function inOrder(places, mail) {
+  const seen = new Set();
   return places
-    .map((place) => ({ place, rank: rank(place) }))
-    .sort((x, y) => x.rank - y.rank)
-    .map((x) => x.place);
+    .map((place) => {
+      const isNew = !seen.has(place.source.name);
+      seen.add(place.source.name);
+      const kind = kindOf(place, mail);
+      return { ...place, kind: KINDS[kind], order: kind * 2 + (isNew ? 0 : 1) };
+    })
+    .sort((x, y) => x.order - y.order);
 }
 
 /** proofs: the quotes of the AI. found: what the rules found for the same field and value. */
@@ -64,22 +87,20 @@ export function placesOf(value, proofs, found, mail, a) {
       places.push(place);
     }
   });
-  return inOrder(places).slice(0, MOST);
+  return inOrder(places, mail).slice(0, MOST);
 }
 
-function describe({ source, at, byAI }) {
+function describe({ source, at, byAI, kind }) {
   const page = /\.pdf$/i.test(source.name) ? `, p. ${source.text.slice(0, at).split("\f").length}` : "";
-  return `${byAI ? "Source given by the AI" : "Also found here"}: ${source.name}${page}`;
+  const name = source.file ? `${source.name}${page} (${kind})` : kind;
+  return `${name}${byAI ? ", given by the AI" : ""}`;
 }
 
-/** A numbered mark for every place, such as AI 1, AI 2, AI 3 and +2. */
-export function placeMarks(places, text, kind) {
-  const marks = places.map((place, i) => ({
-    text: places.length > 1 ? `${text} ${i + 1}` : text,
+/** One mark for all places, such as AI +2. Every click shows the next one. */
+export function placeMark(places, text, kind) {
+  return {
+    text,
     kind,
-    title: describe(place),
-    open: openText(place.source, place.at, place.length),
-  }));
-  const rest = marks.slice(VISIBLE);
-  return rest.length ? [...marks.slice(0, VISIBLE), { text: `+${rest.length}`, kind, title: "Show the other places", more: rest }] : marks;
+    places: places.map((place) => ({ title: describe(place), open: openText(place.source, place.at, place.length) })),
+  };
 }

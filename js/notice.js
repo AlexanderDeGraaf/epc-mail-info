@@ -3,6 +3,7 @@ import { app, copy, el } from "./dom.js";
 import { log } from "./log.js";
 import { report } from "./report.js";
 import { session } from "./state.js";
+import { clearReference } from "./topbar.js";
 import { closeViewer } from "./viewer.js";
 
 export function reportButton() {
@@ -13,6 +14,7 @@ export function reportButton() {
 
 export function notice(title, text, withReport) {
   closeViewer();
+  clearReference();
   const box = el("div", { className: "notice", role: "status" }, el("strong", { textContent: title }), el("div", { textContent: text }));
   if (withReport) {
     log(`shown: ${title}. ${text}`);

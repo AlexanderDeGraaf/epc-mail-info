@@ -8,55 +8,58 @@
   <title>EP&amp;C Mail Info</title>
   <!-- Office.js must be loaded from Microsoft's own server. It is the only external file. -->
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-  <link rel="stylesheet" href="mailinfo.css?v=1.18.1">
+  <link rel="stylesheet" href="mailinfo.css?v=1.19.0">
   <!-- The version behind every file, so that Outlook never mixes old and new files. Written by tools/version.mjs. -->
   <script type="importmap">
     {
       "imports": {
-        "./js/ai.js": "./js/ai.js?v=1.18.1",
-        "./js/analyse.js": "./js/analyse.js?v=1.18.1",
-        "./js/bytes.js": "./js/bytes.js?v=1.18.1",
-        "./js/cases.js": "./js/cases.js?v=1.18.1",
-        "./js/check.js": "./js/check.js?v=1.18.1",
-        "./js/child.js": "./js/child.js?v=1.18.1",
-        "./js/config.js": "./js/config.js?v=1.18.1",
-        "./js/dates.js": "./js/dates.js?v=1.18.1",
-        "./js/deadline.js": "./js/deadline.js?v=1.18.1",
-        "./js/documents.js": "./js/documents.js?v=1.18.1",
-        "./js/dom.js": "./js/dom.js?v=1.18.1",
-        "./js/entries.js": "./js/entries.js?v=1.18.1",
-        "./js/files.js": "./js/files.js?v=1.18.1",
-        "./js/find.js": "./js/find.js?v=1.18.1",
-        "./js/log.js": "./js/log.js?v=1.18.1",
-        "./js/main.js": "./js/main.js?v=1.18.1",
-        "./js/notice.js": "./js/notice.js?v=1.18.1",
-        "./js/numbers.js": "./js/numbers.js?v=1.18.1",
-        "./js/ocr.js": "./js/ocr.js?v=1.18.1",
-        "./js/options.js": "./js/options.js?v=1.18.1",
-        "./js/outlook.js": "./js/outlook.js?v=1.18.1",
-        "./js/overview.js": "./js/overview.js?v=1.18.1",
-        "./js/panel.js": "./js/panel.js?v=1.18.1",
-        "./js/pdf.js": "./js/pdf.js?v=1.18.1",
-        "./js/places.js": "./js/places.js?v=1.18.1",
-        "./js/report.js": "./js/report.js?v=1.18.1",
-        "./js/resulttext.js": "./js/resulttext.js?v=1.18.1",
-        "./js/rows.js": "./js/rows.js?v=1.18.1",
-        "./js/search.js": "./js/search.js?v=1.18.1",
-        "./js/source.js": "./js/source.js?v=1.18.1",
-        "./js/state.js": "./js/state.js?v=1.18.1",
-        "./js/status.js": "./js/status.js?v=1.18.1",
-        "./js/storage.js": "./js/storage.js?v=1.18.1",
-        "./js/text.js": "./js/text.js?v=1.18.1",
-        "./js/theme.js": "./js/theme.js?v=1.18.1",
-        "./js/viewer.js": "./js/viewer.js?v=1.18.1",
-        "./js/window.js": "./js/window.js?v=1.18.1",
-        "./js/zip.js": "./js/zip.js?v=1.18.1"
+        "./js/ai.js": "./js/ai.js?v=1.19.0",
+        "./js/analyse.js": "./js/analyse.js?v=1.19.0",
+        "./js/bytes.js": "./js/bytes.js?v=1.19.0",
+        "./js/cases.js": "./js/cases.js?v=1.19.0",
+        "./js/check.js": "./js/check.js?v=1.19.0",
+        "./js/child.js": "./js/child.js?v=1.19.0",
+        "./js/config.js": "./js/config.js?v=1.19.0",
+        "./js/dates.js": "./js/dates.js?v=1.19.0",
+        "./js/deadline.js": "./js/deadline.js?v=1.19.0",
+        "./js/documents.js": "./js/documents.js?v=1.19.0",
+        "./js/dom.js": "./js/dom.js?v=1.19.0",
+        "./js/edits.js": "./js/edits.js?v=1.19.0",
+        "./js/entries.js": "./js/entries.js?v=1.19.0",
+        "./js/files.js": "./js/files.js?v=1.19.0",
+        "./js/find.js": "./js/find.js?v=1.19.0",
+        "./js/log.js": "./js/log.js?v=1.19.0",
+        "./js/main.js": "./js/main.js?v=1.19.0",
+        "./js/notice.js": "./js/notice.js?v=1.19.0",
+        "./js/numbers.js": "./js/numbers.js?v=1.19.0",
+        "./js/ocr.js": "./js/ocr.js?v=1.19.0",
+        "./js/options.js": "./js/options.js?v=1.19.0",
+        "./js/outlook.js": "./js/outlook.js?v=1.19.0",
+        "./js/overview.js": "./js/overview.js?v=1.19.0",
+        "./js/panel.js": "./js/panel.js?v=1.19.0",
+        "./js/pdf.js": "./js/pdf.js?v=1.19.0",
+        "./js/places.js": "./js/places.js?v=1.19.0",
+        "./js/report.js": "./js/report.js?v=1.19.0",
+        "./js/resulttext.js": "./js/resulttext.js?v=1.19.0",
+        "./js/rows.js": "./js/rows.js?v=1.19.0",
+        "./js/search.js": "./js/search.js?v=1.19.0",
+        "./js/source.js": "./js/source.js?v=1.19.0",
+        "./js/state.js": "./js/state.js?v=1.19.0",
+        "./js/status.js": "./js/status.js?v=1.19.0",
+        "./js/storage.js": "./js/storage.js?v=1.19.0",
+        "./js/text.js": "./js/text.js?v=1.19.0",
+        "./js/theme.js": "./js/theme.js?v=1.19.0",
+        "./js/topbar.js": "./js/topbar.js?v=1.19.0",
+        "./js/viewer.js": "./js/viewer.js?v=1.19.0",
+        "./js/window.js": "./js/window.js?v=1.19.0",
+        "./js/xlsx.js": "./js/xlsx.js?v=1.19.0",
+        "./js/zip.js": "./js/zip.js?v=1.19.0"
       }
     }
   </script>
 </head>
 <body>
   <main id="app"></main>
-  <script type="module" src="js/main.js?v=1.18.1"></script>
+  <script type="module" src="js/main.js?v=1.19.0"></script>
 </body>
 </html>

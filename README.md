@@ -1,6 +1,6 @@
 # EP&C Mail Info
 
-Read-only Outlook add-in. Shows references, dates, requests and attachments of the selected email with fixed rules. After a click, "Check with AI" sends the text of the email and its attachments to a Power Automate flow that the user connects. The address of that flow is kept in the browser storage of the user and is never in this repository. Attachments are read on the computer of the user. Results of checks and scans are kept there for 7 days.
+Read-only Outlook add-in. Shows references, dates, requests and attachments of the selected email with fixed rules. After a click, "Check with AI" sends the text of the email and its attachments to a Power Automate flow that the user connects. The address of that flow is kept in the browser storage of the user and is never in this repository. Attachments are read on the computer of the user. Results of checks and scans, and values that the user changed, are kept there for 7 days.
 
 - `mailinfo.html`, `mailinfo.css`: the page and its style
 - `js/`: the program. It starts in `main.js`

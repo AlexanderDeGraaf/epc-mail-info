@@ -13,7 +13,7 @@ export function claims(a) {
       list.push({ id: String(list.length + 1), field, value, found_in: found.where || "" });
     }
   };
-  a.ownRefs.forEach((x) => add("EP&C ref.", x));
+  a.ownRefs.slice(0, 20).forEach((x) => add("EP&C ref.", x)); // A list of a whole family must leave room for the other data.
   a.otherRefs.forEach((x) => add("Their ref.", x));
   a.numbers.forEach((x) => add("Number", x));
   a.facts.forEach((x) => {

@@ -1,13 +1,14 @@
-/* The text of attachments: PDF, scan, Word, and the same inside a ZIP. Everything stays on this computer. */
+/* The text of attachments: PDF, scan, Word, Excel, and the same inside a ZIP. Everything stays on this computer. */
 import { MAX_PAGES, MAX_SCAN, MAX_TEXT } from "./config.js";
 import { whyNotRead } from "./documents.js";
 import { scanPages } from "./ocr.js";
 import { openPdf, pageItems } from "./pdf.js";
 import { foreignLanguage } from "./text.js";
+import { readSheets } from "./xlsx.js";
 import { listZip, unzip } from "./zip.js";
 
 export const extension = (name) => (/\.([a-z0-9]{1,5})$/i.exec(name) || ["", "file"])[1].toLowerCase();
-export const isReadable = (file) => !file.inline && file.type === "file" && /\.(pdf|docx|zip)$/i.test(file.name);
+export const isReadable = (file) => !file.inline && file.type === "file" && /\.(pdf|docx|xls[xm]|zip)$/i.test(file.name);
 const baseName = (path) => path.split("/").pop();
 const withoutSpace = (text) => text.replace(/\s/g, "");
 const joinText = (parts) => parts.map((part) => part.text).join("");
@@ -60,7 +61,7 @@ async function readPdf(name, bytes, job) {
     : isNonsense(scan)
       ? "scan, not readable with OCR, perhaps another language"
       : "scan, no text found with OCR";
-  return { text: scan && isNonsense(scan) ? "" : text, scan, problem, note: pdfNote(scan, count, total) };
+  return { text: scan && isNonsense(scan) ? "" : text, scan, problem, note: pdfNote(scan, count, total), partial: total > count };
 }
 
 async function readWord(bytes) {
@@ -73,9 +74,28 @@ async function readWord(bytes) {
   return { text: texts.join(""), scan: null, problem: "no readable text, probably a scan", note: "Word" };
 }
 
+async function readExcel(bytes) {
+  const { text, sheets, partial } = await readSheets(bytes);
+  return {
+    text,
+    scan: null,
+    problem: "no text in this Excel file",
+    note: `Excel, ${sheets} ${sheets === 1 ? "sheet" : "sheets"}`,
+    short: true,
+    partial,
+  };
+}
+
+function readOne(name, bytes, job) {
+  if (/\.pdf$/i.test(name)) {
+    return readPdf(name, bytes, job);
+  }
+  return /\.docx$/i.test(name) ? readWord(bytes) : readExcel(bytes);
+}
+
 async function readZip(name, bytes, room, job) {
   const files = listZip(bytes);
-  const readable = files.filter((file) => /\.(pdf|docx)$/i.test(file.name));
+  const readable = files.filter((file) => /\.(pdf|docx|xls[xm])$/i.test(file.name));
   const others = files.filter((file) => !readable.includes(file));
   const read = [];
   for (const [i, file] of readable.entries()) {
@@ -106,10 +126,11 @@ export async function readFile(name, bytes, room, job) {
   if (/\.zip$/i.test(name)) {
     return readZip(name, bytes, room, job);
   }
-  const file = /\.pdf$/i.test(name) ? await readPdf(name, bytes, job) : await readWord(bytes);
+  const file = await readOne(name, bytes, job);
+  const partial = !!file.partial || file.text.length > MAX_TEXT;
   const text = file.text.replace(/[\r\u00a0]/g, " ").slice(0, MAX_TEXT); // Same length, so that a place in the text stays a place in the file.
-  if (withoutSpace(text).length < 40) {
+  if (withoutSpace(text).length < (file.short ? 1 : 40)) {
     return [{ name: baseName(name), error: file.problem, bytes }];
   }
-  return [{ name: baseName(name), text, note: file.note, bytes, scan: file.scan, language: foreignLanguage(text) }];
+  return [{ name: baseName(name), text, note: file.note, partial, bytes, scan: file.scan, language: foreignLanguage(text) }];
 }

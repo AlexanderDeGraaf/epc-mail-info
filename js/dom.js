@@ -70,18 +70,92 @@ export function valueNode(text, open, className = "value") {
   });
 }
 
-/** A mark behind a value: { text, kind, title, open }. One with "more" makes place for those marks. */
-export function markNode({ text, kind = "", title, open, more }) {
-  const showMore = () => {
-    const nodes = more.map(markNode);
-    node.replaceWith(...nodes);
-    nodes[0].focus();
-  };
-  const action = more ? showMore : open;
-  const node = action ? el("button", { type: "button", className: `tag ${kind}`, textContent: text, onclick: action }) : tag(text, kind);
+/** A mark for more places: "AI +2", and after a click "AI 1/3". */
+function placesNode({ text, kind, places }) {
+  let shown = -1;
+  const node = button(places.length > 1 ? `${text} +${places.length - 1}` : text, () => {
+    shown = (shown + 1) % places.length;
+    const { title, open } = places[shown];
+    if (places.length > 1) {
+      node.textContent = `${text} ${shown + 1}/${places.length}`;
+      node.title = `Shown: ${title}. Click for the next source`;
+    }
+    open();
+  });
+  node.className = `tag ${kind}`;
+  node.title =
+    places.length > 1 ? `${places.length} sources. Click to see them one by one. First: ${places[0].title}` : `Source: ${places[0].title}`;
+  return node;
+}
+
+/** A mark behind a value: { text, kind, title, open }, or with "places" for its sources. */
+export function markNode(mark) {
+  if (mark.places) {
+    return placesNode(mark);
+  }
+  const { text, kind = "", title, open } = mark;
+  const node = open ? button(text, open, { className: `tag ${kind}` }) : tag(text, kind);
   if (title) {
     node.title = title;
   }
+  return node;
+}
+
+/** Lets the user change a value with a double click or F2. Enter keeps it, Escape does not. done runs when nothing was changed. */
+export function makeEditable(node, value, save, done) {
+  const open = node.onclick;
+  let timer = 0;
+  if (open) {
+    // A single click waits a moment, because it can be the first half of a double click. With the keyboard there is no doubt.
+    node.onclick = (event) => {
+      clearTimeout(timer);
+      if (!event.detail) {
+        open(event);
+      } else if (event.detail === 1) {
+        timer = setTimeout(open, 250);
+      }
+    };
+  }
+  function edit() {
+    clearTimeout(timer);
+    const field = el("textarea", {
+      className: "edit",
+      value,
+      rows: Math.min(6, Math.ceil((value.length + 1) / 26)),
+      "aria-label": "Change this value",
+    });
+    let finished = false;
+    const finish = (keep) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      const text = field.value.replace(/\s+/g, " ").trim();
+      field.replaceWith(node);
+      if (keep && text !== value) {
+        save(text);
+      } else {
+        done();
+      }
+    };
+    field.onblur = () => finish(true);
+    field.onkeydown = (event) => {
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        finish(event.key === "Enter");
+      }
+    };
+    node.replaceWith(field);
+    field.focus();
+    field.select();
+  }
+  node.ondblclick = edit;
+  node.onkeydown = (event) => {
+    if (event.key === "F2") {
+      edit();
+    }
+  };
+  node.title = `${open ? "Click to see the source. " : ""}Double-click to change`;
   return node;
 }
 

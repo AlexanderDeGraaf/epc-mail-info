@@ -14,11 +14,12 @@
  */
 import { openSelected, whenCaseChanges } from "./cases.js";
 import { startSourceWindow } from "./child.js";
-import { START_LIMIT, VERSION } from "./config.js";
+import { START_LIMIT } from "./config.js";
 import { app, el } from "./dom.js";
 import { notice } from "./notice.js";
 import { showCase, showWaiting } from "./panel.js";
 import { startTheme } from "./theme.js";
+import { topBar } from "./topbar.js";
 import { isSourceWindow, whenViewerCloses } from "./viewer.js";
 
 let started = false;
@@ -48,7 +49,7 @@ async function begin({ host } = {}) {
 }
 
 function start() {
-  app.before(el("div", { className: "version", textContent: VERSION, title: "Version of EP&C Mail Info" })); // Always in view, also when something goes wrong.
+  app.before(topBar); // Always in view, also when something goes wrong.
   if (!window.Office || typeof Office.onReady !== "function") {
     const help = "The Microsoft file that this panel needs could not be loaded. Check the internet connection and open the panel again.";
     notice("Outlook connection not loaded", help, true);

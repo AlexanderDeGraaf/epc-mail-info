@@ -11,6 +11,7 @@ import { attachmentBytes, pause, readMail, supports } from "./outlook.js";
 import { outcome } from "./report.js";
 import { session } from "./state.js";
 import { deleteChecks, keepCheck, readCheck } from "./storage.js";
+import { clearReference } from "./topbar.js";
 import { clearWindow } from "./window.js";
 
 const cases = new Map(); // By the id of the email, the oldest first.
@@ -34,7 +35,7 @@ function setStatus(c, text) {
 }
 function keep(c) {
   if (!c.forgotten) {
-    keepCheck({ key: c.key, at: Date.now(), claude: c.mail.check, scans: c.scans }); // The name "claude" is that of the results that users already have.
+    keepCheck({ key: c.key, at: Date.now(), claude: c.mail.check, scans: c.scans, edits: c.mail.edits }); // The name "claude" is that of the results that users already have.
   }
 }
 const seconds = (since) => Math.round((Date.now() - since) / 1000);
@@ -202,6 +203,15 @@ export function startCheck(c) {
   work(c);
 }
 
+/** Keeps a value that the user changed, as long as the results are kept. It goes nowhere else. */
+export function saveEdits(c, edits) {
+  log(`values changed by the user: ${edits.length}`);
+  c.mail.edits = edits;
+  c.forgotten = false;
+  keep(c);
+  refresh(c);
+}
+
 /** Stops waiting for the AI. What was already sent stays sent, only its answer is not used. */
 export function stopCheck(c) {
   log(`check stopped by the user after ${seconds(c.since)} s`);
@@ -219,6 +229,7 @@ export async function forgetResults() {
   await deleteChecks();
   cases.forEach((c) => {
     c.mail.check = null;
+    c.mail.edits = [];
     c.scans = {};
     c.forgotten = true;
   });
@@ -251,6 +262,7 @@ async function openCase(item, key, stillOpen) {
   const saved = await readCheck(key);
   const mail = await readMail(item, stillOpen);
   mail.check = saved && saved.claude ? restoreCheck(saved.claude) : null;
+  mail.edits = (saved && saved.edits) || [];
   const nothingToRead = !supports("1.8") || !mail.attachments.some(isReadable);
   return { key, mail, scans: (saved && saved.scans) || {}, loadedFiles: {}, read: nothingToRead, status: "" };
 }
@@ -271,6 +283,7 @@ function leaveCurrent() {
     current.leave();
   }
   session.current = null;
+  clearReference();
   clearWindow();
   return () => visit === session.visit;
 }

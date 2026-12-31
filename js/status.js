@@ -18,16 +18,18 @@ function readingStep(c) {
   const bad = mail.read.filter((file) => file.error && !isSkipped(file) && !file.error.startsWith("also inside"));
   const scans = good.filter((file) => file.scan);
   const skipped = mail.read.filter(isSkipped);
+  const partial = good.filter((file) => file.partial);
   const done = c.read && hasFiles && mail.read.length > 0;
   const attachments = done ? count(good.length, "attachment") : "";
   const notes = [
     bad.length ? `${bad.length} not readable, see below` : "",
     scans.length ? `${count(scans.length, "scan")} (OCR)` : "",
+    partial.length ? `${partial.length} only the first part` : "",
     skipped.length ? `${skipped.length} skipped` : "",
   ];
   const note = done ? notes.filter(Boolean).join(", ") : "";
   const title = done && skipped.length ? "Skipped: claims, description, drawings and cited patents" : "";
-  const state = bad.length && done ? "partly" : "done";
+  const state = (bad.length || partial.length) && done ? "partly" : "done";
   if (mail.bodyError) {
     return [
       { state: "failed", text: "Email text not received" },

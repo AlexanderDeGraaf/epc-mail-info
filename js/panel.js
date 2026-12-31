@@ -1,21 +1,38 @@
 /* Draws one email: the status, the info box, what needs a look, and the tools under Other. */
 import { analyse } from "./analyse.js";
-import { openSelected } from "./cases.js";
+import { openSelected, saveEdits } from "./cases.js";
 import { splitPoints } from "./check.js";
 import { AGENT, fileKind, isFromAgent, isInvoice, officialDocument } from "./documents.js";
-import { app, button, context, copy, copyBadge, el, markNode, outsideLink, registerLinks, section, small, tag, valueNode } from "./dom.js";
+import {
+  app,
+  button,
+  context,
+  copy,
+  copyBadge,
+  el,
+  makeEditable,
+  markNode,
+  outsideLink,
+  registerLinks,
+  section,
+  small,
+  tag,
+  valueNode,
+} from "./dom.js";
+import { applyEdits, changeValue } from "./edits.js";
 import { log, placeInCode } from "./log.js";
 import { notice } from "./notice.js";
 import { findPatentNumbers, withoutKindCode } from "./numbers.js";
 import { technicalOptions } from "./options.js";
 import { attachmentBytes, supports } from "./outlook.js";
 import { resultText } from "./resulttext.js";
-import { categoryRows, entryRows, rowsWithAI, rowsWithoutAI } from "./rows.js";
+import { REFERENCE, categoryRows, entryRows, rowsWithAI, rowsWithoutAI } from "./rows.js";
 import { searchBox } from "./search.js";
 import { showFile, showPdf, showText, sourceOf } from "./source.js";
 import { session } from "./state.js";
 import { statusBox } from "./status.js";
 import { size } from "./text.js";
+import { clearReference, showReference } from "./topbar.js";
 import { closeViewer, isViewerOpen } from "./viewer.js";
 
 const REPLIES = {
@@ -50,47 +67,82 @@ function pointNode({ text, literal, open, marks }) {
   return el("li", {}, literal ? valueNode(text, open, "ask") : text, ...marks.map(markNode));
 }
 
-function rowNode({ value, old, open, copy: canCopy, points, marks, number, note, style }) {
+/** The value of a row, which the user can change. Then it gets the mark "changed", and a click on that puts the old value back. */
+function editableValue(row, onChange) {
+  const { value, note, open, edit } = row;
+  const node = value ? valueNode(value, open) : el("span", { textContent: note });
+  return edit ? makeEditable(node, value, (text) => onChange(row, text), showWaiting) : node;
+}
+function changedMark(row, onChange) {
+  const title = `Changed by you. It was: ${row.edit.was || "not found"}. Click to put that back`;
+  return markNode({ text: "changed", kind: "warn", title, open: () => onChange(row, "") });
+}
+
+function rowNode(row, onChange) {
+  const { value, old, copy: canCopy, points, marks, number, note, style, edit } = row;
   const markNodes = marks.map(markNode);
+  const canFill = !value && !!edit; // "not found", which the user can fill in.
   const hasContent = value || points.length > 0;
   return el(
     "dd",
     { className: style },
     old ? el("s", { className: "muted", textContent: old }) : null,
     old ? " " : null,
-    value ? valueNode(value, open) : null,
+    value || canFill ? editableValue(row, onChange) : null,
     value && canCopy ? copyBadge(value) : null,
+    edit && edit.changed ? changedMark(row, onChange) : null,
     points.length ? el("ul", { className: "points" }, ...points.map(pointNode)) : null,
     ...(value ? markNodes : []),
     number ? registerLinks(value, number.links) : null,
-    note ? el("span", { className: hasContent ? "context" : "", textContent: note }) : null,
+    note && !canFill ? el("span", { className: hasContent ? "context" : "", textContent: note }) : null,
     ...(value ? [] : markNodes),
   );
 }
 
-/** The reference that opens the case in Patricia, at the top next to the version. The label only shows when there is none. */
-function caseReference(rows) {
-  const own = rows.filter((row) => row.part === "top");
-  const found = own.some((row) => row.value);
-  return own.length ? table(own, found ? "reference" : "reference missing") : null;
+/** Many references, such as those of a whole family, take one place. The one in view also stands in the bar at the top. */
+function referencesNode(c, rows, onChange) {
+  const node = el("dd");
+  const count = rows.length;
+  function show(index) {
+    c.reference = (index + count) % count;
+    const row = rows[c.reference];
+    const step = (text, name, by) => button(text, () => show(c.reference + by), { "aria-label": name, title: name });
+    const pager = el(
+      "div",
+      { className: "pager" },
+      step("\u2039", "Previous reference", -1),
+      el("span", { className: "muted", textContent: `${c.reference + 1} of ${count}` }),
+      step("\u203a", "Next reference", 1),
+    );
+    node.replaceChildren(...rowNode(row, onChange).childNodes, ...(count > 1 ? [pager] : []));
+    showReference(row.value, count - 1, () => show(c.reference + 1));
+  }
+  show(Math.min(c.reference || 0, count - 1));
+  return node;
 }
 
 /** Rows in two columns. The same label is written once. */
-function table(rows, className = "meta") {
+function table(rows, onChange, className = "meta") {
   const cells = rows.flatMap((row, i) => {
     const repeated = i > 0 && rows[i - 1].label === row.label;
-    return [el("dt", { textContent: repeated ? "" : row.label }), rowNode(row)];
+    return [el("dt", { textContent: repeated ? "" : row.label }), rowNode(row, onChange)];
   });
   return el("dl", { className }, ...cells);
 }
 
-function infoBox(rows) {
+function infoBox(c, rows) {
+  const onChange = (row, value) => saveEdits(c, changeValue(c.mail.edits, row, value));
+  const references = rows.filter((row) => row.label === REFERENCE);
   const sections = PARTS.flatMap(({ name, title, note }) => {
-    const own = rows.filter((row) => row.part === name);
-    if (!own.length) {
+    const own = rows.filter((row) => row.part === name && !references.includes(row));
+    const withReferences = name === "case" && references.length > 0;
+    if (!own.length && !withReferences) {
       return [];
     }
-    const list = table(own, name === "asked" ? "meta stack" : "meta");
+    const list = table(own, onChange, name === "asked" ? "meta stack" : "meta");
+    if (withReferences) {
+      list.prepend(el("dt", { textContent: REFERENCE }), referencesNode(c, references, onChange));
+    }
     if (note) {
       list.append(el("dd", { className: "context whole", textContent: note }));
     }
@@ -203,7 +255,7 @@ function needsLook(attachment, mail) {
   return (
     isInvoice(attachment.name) ||
     (/\.zip$/i.test(attachment.name) && read.length > 0) ||
-    read.some((file) => file.language || (file.error && !/skipped$/.test(file.error)))
+    read.some((file) => file.language || file.partial || (file.error && !/skipped$/.test(file.error)))
   );
 }
 
@@ -296,6 +348,8 @@ function rememberView() {
   const open = [...app.querySelectorAll("details[open]")].map((node) => node.id);
   const typing = document.activeElement && document.activeElement.closest(".ask input");
   const draft = typing && typing.value;
+  const scroller = document.scrollingElement.scrollTop ? document.scrollingElement : document.body;
+  const { scrollTop } = scroller;
   return () => {
     open.forEach((id) => {
       const node = document.getElementById(id);
@@ -308,6 +362,7 @@ function rememberView() {
       field.value = draft;
       field.focus();
     }
+    scroller.scrollTop = scrollTop;
   };
 }
 
@@ -317,11 +372,12 @@ function drawPanel(c) {
   c.drawn = true;
   c.dirty = false;
   closeViewer();
+  clearReference();
 
   const a = analyse(mail);
   const check = c.read ? mail.check : null; // The sources of a saved check are looked up in the attachments, so those are read first.
   const result = check ? rowsWithAI(a, mail, check) : rowsWithoutAI(a, mail);
-  const rows = [...result.rows, ...categoryRows(a, mail, check)];
+  const rows = applyEdits([...result.rows, ...categoryRows(a, mail, check), ...entryRows(a, mail, check)], mail);
   const { inView, more, count } = lists(c, a, check, result);
   const status = statusBox(c, () => c.dirty && render(c));
   const moreRows = table(rows.filter((row) => row.part === "more"));
@@ -331,7 +387,9 @@ function drawPanel(c) {
     searchBox(c, a, rows),
     button("Copy simple prompt for Copilot", (node) => copy(COPILOT_PROMPT, node)),
     check
-      ? button("Copy result", (node) => copy(resultText(check.answer, result.items), node), { title: "Copies the whole result in Dutch" })
+      ? button("Copy result", (node) => copy(resultText(check.answer, result.items, mail.edits), node), {
+          title: "Copies the whole result in Dutch",
+        })
       : null,
     el(
       "details",
@@ -344,14 +402,13 @@ function drawPanel(c) {
   );
   app.replaceChildren(
     ...[
-      caseReference(rows),
       mail.bodyError ? incompleteNotice(mail.bodyError) : null,
       status.box,
-      infoBox([...rows, ...entryRows(a, mail, check)]),
+      infoBox(c, rows),
       el("div", { className: "bar tools" }, ...replyButtons(a, mail, check)),
       ...inView,
       el("details", { className: "more other", id: "other" }, el("summary", { textContent: "Other" }), tools),
-      small(`Click a value to see its source.${check ? "" : " Found with fixed rules, without AI."}`),
+      small(`Click a value to see its source, double-click to change it.${check ? "" : " Found with fixed rules, without AI."}`),
     ].filter(Boolean),
   );
   restore();
@@ -368,7 +425,7 @@ function render(c) {
 
 /** Draws a case. While the user looks at a source or fills in the address, the new drawing waits. */
 export function showCase(c, isNew) {
-  if (!isNew && (isViewerOpen() || app.querySelector(".claude input"))) {
+  if (!isNew && (isViewerOpen() || app.querySelector(".claude input, .edit"))) {
     c.dirty = true;
     return;
   }

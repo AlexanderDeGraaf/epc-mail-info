@@ -1,10 +1,10 @@
 /* The rows of the info box, before they are drawn. The same rows are searched by "Search".
-   part   where the row stands: top, asked, case, entry, email or more
+   part   where the row stands: asked, case, entry, email or more
    label  first column
    value  the thing itself, with a copy button unless copy is false. open shows its source, old is the value that it replaces
    note   explanation, or the whole text when there is no value
    points a list of { text, open, marks }
-   marks  what stands behind the value: { text, kind, title, open }. more holds marks that come after a click
+   marks  what stands behind the value: { text, kind, title, open }. With places it is one mark for all sources
    number the patent number that gives the register links */
 import { noCase } from "./analyse.js";
 import { lookUp, problemWith, review, splitPoints } from "./check.js";
@@ -12,22 +12,22 @@ import { describeDate, describeDeadline } from "./deadline.js";
 import { OUTGOING, emailCategory, fileKind, isFromAgent, isInvoice } from "./documents.js";
 import { markConflicts } from "./entries.js";
 import { findPatentNumbers } from "./numbers.js";
-import { placeMarks, placesOf } from "./places.js";
-import { sourceOf } from "./source.js";
+import { placeMark, placesOf } from "./places.js";
+import { openText, sourceOf } from "./source.js";
 
 const row = (part, label, value, extra = {}) => ({ part, label, value, note: "", style: "", copy: true, points: [], marks: [], ...extra });
 const text = (part, label, note, extra) => row(part, label, "", { note, ...extra });
 
-const PART_OF = { "EP&C ref.": "top", Deadline: "asked" };
-const partOf = (field) => PART_OF[field] || "case";
+export const REFERENCE = "EP&C ref.";
+export const partOf = (field) => (field === "Deadline" ? "asked" : "case");
 
 const MISSING = "unknown, the text is missing";
 const FROM_AI = { text: "AI", kind: "ai", title: "From AI" };
 const SCAN = { text: "scan", kind: "warn", title: "Read with OCR. Compare it with the page." };
 const QUOTE_NOT_FOUND = { text: "quote not found", kind: "bad" };
 const aiMark = (open) => (open ? { ...FROM_AI, title: "From AI. Click to see the source", open } : FROM_AI);
-/** The mark of the AI, once for every place where the value or quote stands. */
-const aiMarks = (places) => (places.length ? placeMarks(places, "AI", "ai") : [FROM_AI]);
+/** The mark of the AI, with every place where the value or quote stands. */
+const sourcesOfAI = (places) => (places.length ? placeMark(places, "AI", "ai") : FROM_AI);
 
 /* ---------- Without AI ---------- */
 
@@ -74,12 +74,11 @@ function deadlineRow(a, mail) {
 function caseDetails(a) {
   const certain = (x) => !x.earlier && !x.warn && !/^after/.test(x.label || "");
   const numbers = a.numbers.filter((x) => certain(x) && !x.file && !/^US (?:patent|publication)$/.test(x.label));
+  // All references of a family, first those that the email itself names. The rest keeps its warning.
+  const own = a.ownRefs.filter((x) => !x.earlier).sort((x, y) => Number(!!x.warn) - Number(!!y.warn));
   const facts = ["Title", "Applicant", "Filing date"].flatMap((label) => a.facts.filter((x) => x.label === label).slice(0, 1));
   return [
-    ...a.ownRefs
-      .filter(certain)
-      .slice(0, 3)
-      .map((found) => ({ label: "EP&C ref.", found })),
+    ...own.map((found) => ({ label: REFERENCE, found })),
     ...a.otherRefs
       .filter(certain)
       .slice(0, 3)
@@ -104,17 +103,24 @@ function moreRows(a) {
   ];
 }
 
+const warningOf = ({ warn }) => (warn ? [{ text: warn, kind: "warn" }] : []);
+
 /** Returns { rows, shown }. "shown" holds what was found and already has a row, so that it is not listed again. */
 export function rowsWithoutAI(a, mail) {
   const loose = noCase(a);
   const details = loose ? [] : caseDetails(a);
   const caseRows = details.map(({ label, found }) =>
-    row(partOf(label), label, found.value, { note: originOf(found), open: sourceOf(found, mail, a), number: found }),
+    row(partOf(label), label, found.value, {
+      note: originOf(found),
+      open: sourceOf(found, mail, a),
+      number: found,
+      marks: warningOf(found),
+    }),
   );
   if (loose) {
     caseRows.push(text("case", "Case", "no reference or deadline found, probably not about a specific case"));
-  } else if (!caseRows.some((x) => x.label === "EP&C ref.")) {
-    caseRows.unshift(text("top", "EP&C ref.", "not found"));
+  } else if (!caseRows.some((x) => x.label === REFERENCE)) {
+    caseRows.unshift(text("case", REFERENCE, "not found"));
   }
   const rows = [
     ...(a.overview.kind === OUTGOING ? [] : [requestRow(a, mail)]),
@@ -132,7 +138,7 @@ export function rowsWithoutAI(a, mail) {
 /** The marks behind a sentence of the AI: one for each quote that was found, a red one when a quote was not. */
 function evidenceMarks(answer, name, mail, a) {
   const proofs = answer.evidence.filter((x) => x.for.toLowerCase() === name).map((x) => lookUp(x, mail, a));
-  const marks = aiMarks(placesOf("", proofs, [], mail, a));
+  const marks = [sourcesOfAI(placesOf("", proofs, [], mail, a))];
   return proofs.some((x) => !x.found) ? [...marks, QUOTE_NOT_FOUND] : marks;
 }
 
@@ -157,9 +163,9 @@ function foreignPoints(answer, mail, a) {
 function checkedMarks(item, places) {
   const marks = [];
   if (item.verdict === "confirmed") {
-    marks.push(...(places.length ? placeMarks(places, "\u2713", "ok") : [{ text: "\u2713", kind: "ok", title: "Confirmed by AI" }]));
+    marks.push(places.length ? placeMark(places, "\u2713", "ok") : { text: "\u2713", kind: "ok", title: "Confirmed by AI" });
   } else if (item.verdict !== "skipped") {
-    marks.push(...aiMarks(places));
+    marks.push(sourcesOfAI(places));
   }
   if (item.proof && item.proof.scan) {
     marks.push(SCAN);
@@ -183,7 +189,7 @@ function checkedNote(item, a, mail) {
 const isUnchanged = (item) => item.verdict === "confirmed" || item.verdict === "skipped";
 const FIELD_ORDER = [
   "Deadline",
-  "EP&C ref.",
+  REFERENCE,
   "Their ref.",
   "Number",
   "Title",
@@ -195,11 +201,13 @@ const FIELD_ORDER = [
   "Costs",
 ];
 
+const firstOpen = ([place]) => openText(place.source, place.at, place.length);
+
 /** One row for a checked item, with what the rules found next to it. */
 function checkedRow(item, found, a, mail) {
   const unchanged = isUnchanged(item);
-  const open = unchanged && found ? sourceOf(found, mail, a) : item.proof && item.proof.open;
   const places = item.verdict === "skipped" ? [] : placesOf(item.value, item.proofs, unchanged && found ? [found] : [], mail, a);
+  const open = places.length ? firstOpen(places) : unchanged && found ? sourceOf(found, mail, a) : item.proof && item.proof.open;
   let number = null;
   if (item.field === "Number" && (!item.warn || item.verdict === "skipped")) {
     number = unchanged ? found : findPatentNumbers(item.value)[0];
@@ -207,6 +215,7 @@ function checkedRow(item, found, a, mail) {
   return row(partOf(item.field), item.field, item.value, {
     ...checkedNote(item, a, mail),
     old: item.verdict === "corrected" ? item.old : "",
+    olds: item.olds,
     marks: checkedMarks(item, places),
     open,
     number,
@@ -254,9 +263,15 @@ export function rowsWithAI(a, mail, check) {
   const otherFields = items.map((item) => item.field).filter((field) => !FIELD_ORDER.includes(field));
   const fieldRows = [...FIELD_ORDER, ...new Set(otherFields)].flatMap((field) => {
     const rows = rowsOf(field);
-    const expected = !loose && (field === "EP&C ref." || field === "Deadline");
+    const expected = !loose && (field === REFERENCE || field === "Deadline");
     return rows.length || !expected ? rows : [text(partOf(field), field, a.missing ? MISSING : "not found")];
   });
+  const checkedReferences = new Set(items.filter((item) => item.field === REFERENCE).flatMap((item) => [item.value, ...item.olds]));
+  const otherReferences = before.rows.filter((x) => x.label === REFERENCE && x.value && !checkedReferences.has(x.value));
+  if (otherReferences.length) {
+    const place = fieldRows.findLastIndex((x) => x.label === REFERENCE && x.value);
+    fieldRows.splice(place + 1, 0, ...otherReferences);
+  }
   const asked = splitPoints(answer.gevraagd);
   const foreign = foreignPoints(answer, mail, a);
   const kind = answer.role + (answer.type ? `, ${answer.type.toLowerCase()}` : "");
@@ -287,7 +302,15 @@ export function entryRows(a, mail, check) {
   const fromAI = (x) => {
     const proof = lookUp(x, mail, a);
     const places = placesOf(x.value, [proof], [], mail, a);
-    return { ...x, ai: true, also: [], places, open: proof.open, scan: proof.scan, warn: problemWith(x.value, x.quote, proof) };
+    return {
+      ...x,
+      ai: true,
+      also: [],
+      places,
+      open: places.length ? firstOpen(places) : null,
+      scan: proof.scan,
+      warn: problemWith(x.value, x.quote, proof),
+    };
   };
   const fromRules = (x) => ({ ...x, open: sourceOf(x, mail, a), scan: !!(x.src.from && x.src.from.scan) });
   const entries = answer ? markConflicts(answer.map(fromAI)) : a.entries.map(fromRules);
@@ -296,7 +319,7 @@ export function entryRows(a, mail, check) {
       note: x.why + (x.also.length ? `, also in ${x.also.join(", ")}` : ""),
       open: x.open,
       marks: [
-        ...(x.ai ? aiMarks(x.places) : []),
+        ...(x.ai ? [sourcesOfAI(x.places)] : []),
         ...(x.scan ? [SCAN] : []),
         ...(x.conflict
           ? [{ text: "two dates, check", kind: "warn", title: "The email and attachments give different dates for this" }]
