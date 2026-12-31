@@ -1,5 +1,5 @@
 /* The status block at the top, with the button "Check with AI". Grey is waiting, blue is busy, green is done, red is failed. */
-import { startCheck } from "./cases.js";
+import { startCheck, stopCheck } from "./cases.js";
 import { whyNotRead } from "./documents.js";
 import { button, context, el, small } from "./dom.js";
 import { isReadable } from "./files.js";
@@ -140,13 +140,15 @@ export function statusBox(c, onConnected) {
     className: "primary",
     title: "Sends the text of this email and its attachments to your flow",
   });
-  const box = el("div", { className: "claude", role: "status" }, list, start, busy, message);
+  const stop = button("\u00d7", () => stopCheck(c), { className: "stop", title: "Stop the AI check", "aria-label": "Stop the AI check" });
+  const box = el("div", { className: "claude", role: "status" }, list, start, stop, busy, message);
   let running = null;
 
   function draw(busyWith) {
     // Once checked, checking again is not needed. That button is under Technical options.
     start.hidden = !!c.asked || (!!mail.check && c.read && !mail.checkError);
-    box.className = ["claude", start.hidden ? "" : "action", colour(c, busyWith)].filter(Boolean).join(" ");
+    stop.hidden = !c.asked;
+    box.className = ["claude", start.hidden ? "" : "action", c.asked ? "asked" : "", colour(c, busyWith)].filter(Boolean).join(" ");
     list.replaceChildren(...steps(c, busyWith).map(stepNode));
   }
   c.showStatus = (busyWith) => {

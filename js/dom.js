@@ -70,9 +70,15 @@ export function valueNode(text, open, className = "value") {
   });
 }
 
-/** A mark behind a value: { text, kind, title, open }. */
-export function markNode({ text, kind = "", title, open }) {
-  const node = open ? el("button", { type: "button", className: `tag ${kind}`, textContent: text, onclick: open }) : tag(text, kind);
+/** A mark behind a value: { text, kind, title, open }. One with "more" makes place for those marks. */
+export function markNode({ text, kind = "", title, open, more }) {
+  const showMore = () => {
+    const nodes = more.map(markNode);
+    node.replaceWith(...nodes);
+    nodes[0].focus();
+  };
+  const action = more ? showMore : open;
+  const node = action ? el("button", { type: "button", className: `tag ${kind}`, textContent: text, onclick: action }) : tag(text, kind);
   if (title) {
     node.title = title;
   }

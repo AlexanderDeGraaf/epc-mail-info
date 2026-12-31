@@ -68,6 +68,13 @@ function rowNode({ value, old, open, copy: canCopy, points, marks, number, note,
   );
 }
 
+/** The reference that opens the case in Patricia, at the top next to the version. The label only shows when there is none. */
+function caseReference(rows) {
+  const own = rows.filter((row) => row.part === "top");
+  const found = own.some((row) => row.value);
+  return own.length ? table(own, found ? "reference" : "reference missing") : null;
+}
+
 /** Rows in two columns. The same label is written once. */
 function table(rows, className = "meta") {
   const cells = rows.flatMap((row, i) => {
@@ -337,6 +344,7 @@ function drawPanel(c) {
   );
   app.replaceChildren(
     ...[
+      caseReference(rows),
       mail.bodyError ? incompleteNotice(mail.bodyError) : null,
       status.box,
       infoBox([...rows, ...entryRows(a, mail, check)]),

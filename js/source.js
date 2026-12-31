@@ -1,5 +1,6 @@
 /* Opens the place where a value was found, in the separate window or in the panel. */
 import { scanBoxes } from "./ocr.js";
+import { person } from "./text.js";
 import { viewPdf, viewText } from "./viewer.js";
 import { showInWindow } from "./window.js";
 
@@ -25,7 +26,12 @@ export function showFile(file, at = 0, length = 0) {
   showPdf({ title: file.name, bytes: file.bytes, page, from, length, boxes: file.scan && scanBoxes(file.scan[page], from, length) });
 }
 
-export const emailHead = (mail) => `Subject: ${mail.subject || ""}\n\n`;
+/** source is { text, file }, without a file for the email itself. */
+export function openText({ file, text }, at, length) {
+  return () => (file ? showFile(file, at, length) : showText("Email", text, at, length));
+}
+
+export const emailHead = (mail) => `Subject: ${mail.subject || ""}\nFrom: ${person(mail.from || {})}\n\n`;
 
 /** Returns what to do on a click, or null when there is nothing to open. */
 export function sourceOf(found, mail, a) {

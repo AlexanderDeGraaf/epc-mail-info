@@ -105,7 +105,7 @@ async function readFiles(c, files) {
   }
 }
 
-async function check(c) {
+async function check(c, signal) {
   const { mail } = c;
   const a = analyse(mail);
   const list = claims(a);
@@ -113,7 +113,7 @@ async function check(c) {
   const started = Date.now();
   setStatus(c, "AI is checking");
   log(`check started: ${JSON.stringify(message.content).length} characters, ${message.sent.length} attachments, ${message.cut.length} cut`);
-  const answer = await askAI(message.content);
+  const answer = await askAI(message.content, signal);
   const entries = answer.entry ? `${answer.entry.length} to enter` : "no data entry part";
   log(
     `check answered in ${seconds(started)} s: ${answer.items.length} items, ${answer.evidence.length} quotes, ${answer.foreign.length} other language, ${entries}`,
@@ -150,11 +150,16 @@ async function readAttachments(c) {
 
 async function checkWhenAsked(c) {
   while (c.asked && !c.dropped) {
+    const stop = new AbortController();
+    c.stop = stop;
     c.since ||= Date.now();
     c.mail.checkError = "";
     try {
-      await check(c);
+      await check(c, stop.signal);
     } catch (error) {
+      if (stop.signal.aborted) {
+        continue; // Stopped by the user, who may have started again by now.
+      }
       c.mail.checkError = String(error.message || error);
       log(`check failed after ${seconds(c.since)} s: ${c.mail.checkError}`);
     }
@@ -195,6 +200,19 @@ export function startCheck(c) {
   c.since = Date.now();
   c.showStatus(c.status || "Starting");
   work(c);
+}
+
+/** Stops waiting for the AI. What was already sent stays sent, only its answer is not used. */
+export function stopCheck(c) {
+  log(`check stopped by the user after ${seconds(c.since)} s`);
+  c.asked = false;
+  if (c.stop) {
+    c.stop.abort();
+  }
+  if (c.read) {
+    c.status = "";
+  }
+  refresh(c);
 }
 
 export async function forgetResults() {

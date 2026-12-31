@@ -85,10 +85,12 @@ export function all(re, text, fn) {
   while ((m = re.exec(text))) {
     const r = fn(m);
     if (r) {
+      const whole = m[0] + (r.tail || ""); // tail: the next lines, when the value goes on there.
       // The exact piece of text to mark in the source: the value itself, or the whole match when the value was tidied up.
-      const i = m[0].lastIndexOf(r.value);
-      r.raw = i >= 0 ? r.value : m[0].trim();
-      r.at = m.index + (i >= 0 ? i : m[0].search(/\S/));
+      const i = whole.lastIndexOf(r.value);
+      r.raw = i >= 0 ? r.value : whole.trim();
+      r.at = m.index + (i >= 0 ? i : whole.search(/\S/));
+      delete r.tail;
       out.push(r);
     }
     if (!m[0]) {

@@ -106,6 +106,37 @@ const LABELS = [
   ["Client", "client(?: name)?|cli\u00ebnt"],
 ];
 
+const ANY_LABEL = new RegExp(
+  `^\\s*(?:(?:our|your|onze|uw)\\b|ref\\b|re:|date|datum|client|${LABELS.map((label) => label[1]).join("|")})`,
+  "i",
+);
+const ENDS_OPEN = /(?:[,(-]|\b(?:an?|the|of|for|and|or|with|in|to|by|from|een|de|het|van|voor|en|of|met|in|tot|door))$/i;
+const isCapitals = (line) => /[A-Z]{2}/.test(line) && line === line.toUpperCase();
+
+/** The next lines of a title that does not end at the end of its line. */
+function restOfTitle(title, text, end) {
+  let last = title;
+  let tail = "";
+  for (const line of text
+    .slice(end, end + 700)
+    .split("\n")
+    .slice(1, 5)) {
+    const clean = line.trim();
+    const goesOn = ENDS_OPEN.test(last) || (isCapitals(last) && isCapitals(clean) && last.length > 25);
+    if (!goesOn || !clean || clean.includes(":") || /\d{3}/.test(clean) || ANY_LABEL.test(clean)) {
+      break;
+    }
+    tail += `\n${line}`;
+    last = clean;
+  }
+  return tail;
+}
+/** A title with its next lines. */
+function wholeTitle(title, match, text) {
+  const tail = restOfTitle(title, text, match.index + match[0].length);
+  return { value: (title + tail).replace(/\s+/g, " ").trim(), tail };
+}
+
 export function findLabelled(text) {
   return LABELS.reduce(
     (acc, l) =>
@@ -115,7 +146,8 @@ export function findLabelled(text) {
           if (/_{4,}|\.{5,}/.test(v)) {
             return null;
           }
-          return { value: v, key: l[0] + v.toUpperCase(), label: l[0], context: "" };
+          const { value, tail } = l[0] === "Title" ? wholeTitle(v, m, text) : { value: v, tail: "" };
+          return { value, tail, key: l[0] + value.toUpperCase(), label: l[0], context: "" };
         }).slice(0, 3),
       ),
     [],
@@ -138,7 +170,8 @@ export function findTabled(text) {
     ) {
       return null;
     }
-    return { value: v, key: label + v.toUpperCase(), label, context: "", table: true, raw: m[0].trim() };
+    const { value, tail } = title ? wholeTitle(v, m, text) : { value: v, tail: "" };
+    return { value, tail, key: label + value.toUpperCase(), label, context: "", table: true };
   }).slice(0, 2);
 }
 

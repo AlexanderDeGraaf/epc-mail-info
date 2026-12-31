@@ -1,18 +1,15 @@
 /* Checks the answer of the AI against the source. The word of the AI is never enough: a quote must really be there. */
 import { findDates } from "./dates.js";
 import { findPatentNumbers, withoutKindCode } from "./numbers.js";
-import { emailHead, showFile, showText } from "./source.js";
-import { bare, escapeRegExp, person, showDate } from "./text.js";
+import { emailHead, openText } from "./source.js";
+import { bare, escapeRegExp, showDate } from "./text.js";
 
 const compact = (text) => bare(text).replace(/ /g, "");
 
 /** The email and every file that was read, as { name, text, file }. */
-export function sourceTexts(mail, a, head = emailHead(mail)) {
+export function sourceTexts(mail, a) {
   const files = mail.read.filter((file) => file.text).map((file) => ({ name: file.name, text: file.text, file }));
-  return [{ name: "email", text: head + a.body }, ...files];
-}
-export function openText({ file, text }, at, length) {
-  return () => (file ? showFile(file, at, length) : showText("Email", text, at, length));
+  return [{ name: "email", text: emailHead(mail) + a.body }, ...files];
 }
 
 /** The place of a quote. Line breaks and spaces may differ between the file and the quote. */
@@ -23,21 +20,21 @@ function placeOf(quote, text) {
   return match ? { at: match.index, length: match[0].length } : { at: 0, length: 0 };
 }
 
-/** Returns { found, scan, open }. Looks first in the source that the AI names. */
+/** Returns { found, scan, open, source, at, length }. Looks first in the source that the AI names. */
 export function lookUp({ quote, source }, mail, a) {
   const key = compact(quote);
   const shortest = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(key) ? 2 : 4;
   if (key.length < shortest) {
     return { found: false };
   }
-  const texts = sourceTexts(mail, a, `Subject: ${mail.subject || ""}\nFrom: ${person(mail.from || {})}\n\n`);
+  const texts = sourceTexts(mail, a);
   texts.sort((x, y) => (y.name === source) - (x.name === source));
   const hit = texts.find((x) => compact(x.text).includes(key));
   if (!hit) {
     return { found: false };
   }
   const { at, length } = placeOf(quote, hit.text);
-  return { found: true, scan: !!(hit.file && hit.file.scan), open: openText(hit, at, length) };
+  return { found: true, scan: !!(hit.file && hit.file.scan), open: openText(hit, at, length), source: hit, at, length };
 }
 
 const MONTHS_ABROAD = [
@@ -113,7 +110,43 @@ export function problemWith(value, quote, proof) {
   return inQuote(value, quote) ? "" : "value is not in the quote";
 }
 
-/** The items of the AI next to the numbered list that it got. Every row: { field, old, value, verdict, reason, proof, warn }. */
+/** Text that the rules cut off at the end of a line is no mistake to show: the AI only completed it. */
+const isCutOff = ({ field, old, value }) => /^(?:Title|Applicant)$/.test(field) && compact(value).includes(compact(old));
+
+/** The same value from different items becomes one row, with every quote as proof. */
+function mergeSame(rows) {
+  const merged = [];
+  rows.forEach((row) => {
+    const checked = row.verdict !== "not_supported" && row.verdict !== "skipped";
+    const next = { ...row, olds: row.old ? [row.old] : [], proofs: row.proof ? [row.proof] : [], added: row.verdict === "added" };
+    if (row.verdict === "corrected" && isCutOff(row)) {
+      Object.assign(next, { old: "", reason: "" });
+    }
+    const same = checked && merged.find((x) => x.checked && x.field === row.field && sameValue(x.value, row.value));
+    if (!same) {
+      merged.push({ ...next, checked });
+      return;
+    }
+    same.olds.push(...next.olds);
+    same.proofs.push(...next.proofs);
+    same.added ||= next.added;
+    if (next.reason && !same.reason.includes(next.reason)) {
+      same.reason = [same.reason, next.reason].filter(Boolean).join("; "); // Two actions can have the same deadline.
+    }
+    if (row.verdict === "confirmed" || same.verdict === "confirmed") {
+      Object.assign(same, { verdict: "confirmed", old: "" });
+    } else {
+      same.old ||= next.old;
+    }
+    if (same.warn && !row.warn) {
+      Object.assign(same, { warn: "", proof: row.proof });
+    }
+  });
+  return merged;
+}
+
+/** The items of the AI next to the numbered list that it got. Every row: { field, old, value, verdict, reason, proof, warn }.
+    olds and proofs hold those of every item with this value. added tells that the AI came with it. */
 export function review(answer, list, mail, a, missing) {
   const answered = new Set();
   const answeredIds = new Set(answer.items.map((x) => x.id));
@@ -149,13 +182,14 @@ export function review(answer, list, mail, a, missing) {
     return [row];
   }
 
-  const rows = answer.items.flatMap(judge);
+  const rows = mergeSame(answer.items.flatMap(judge));
   const skipped = list.filter((claim) => !answered.has(claim.id));
   return [
     ...rows,
     ...skipped.map(({ field, value }) => ({
       field,
       old: value,
+      olds: [value],
       value,
       verdict: "skipped",
       reason: "",

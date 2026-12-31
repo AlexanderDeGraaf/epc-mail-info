@@ -1,6 +1,7 @@
 /* "Search" under Other. Finds words, their translations and the found data in the email and its attachments. No AI. */
-import { openText, sourceTexts } from "./check.js";
+import { sourceTexts } from "./check.js";
 import { context, el, small, valueNode } from "./dom.js";
+import { openText } from "./source.js";
 import { bare, escapeRegExp, sentences } from "./text.js";
 
 // Words that mean the same, Dutch and English. "field" names the row of the info box that answers the question.

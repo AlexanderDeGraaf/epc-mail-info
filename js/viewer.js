@@ -72,17 +72,48 @@ export function viewText({ title, text, at, length }) {
   }
 }
 
-function hit(left, top, width, height) {
-  const node = el("div", { className: "hit" });
-  Object.assign(node.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
-  return node;
+/** A PDF holds a sentence in many small pieces. Pieces next to each other on one line become one box. */
+function joinLines(boxes) {
+  const lines = [];
+  boxes.forEach((box) => {
+    const height = box.bottom - box.top;
+    const line = lines.find((x) => {
+      const shared = Math.min(x.bottom, box.bottom) - Math.max(x.top, box.top);
+      const gap = Math.max(x.left, box.left) - Math.min(x.right, box.right);
+      return shared > 0.6 * Math.min(height, x.bottom - x.top) && gap < height;
+    });
+    if (!line) {
+      lines.push({ ...box });
+      return;
+    }
+    Object.assign(line, {
+      left: Math.min(line.left, box.left),
+      top: Math.min(line.top, box.top),
+      right: Math.max(line.right, box.right),
+      bottom: Math.max(line.bottom, box.bottom),
+    });
+  });
+  return lines;
+}
+
+/** One layer with all boxes, so that boxes that touch do not become darker. */
+function highlight(boxes) {
+  const nodes = joinLines(boxes).map(({ left, top, right, bottom }) => {
+    const node = el("div", { className: "hit" });
+    Object.assign(node.style, { left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px` });
+    return node;
+  });
+  return el("div", { className: "hits" }, ...nodes);
 }
 
 /** A scan has the place of every word, as parts of the page. */
 function hitsInScan(boxes, view) {
-  return boxes.map(([x0, y0, x1, y1]) =>
-    hit(x0 * view.width - 1, y0 * view.height - 1, (x1 - x0) * view.width + 2, (y1 - y0) * view.height + 2),
-  );
+  return boxes.map(([x0, y0, x1, y1]) => ({
+    left: x0 * view.width - 1,
+    top: y0 * view.height - 1,
+    right: x1 * view.width + 1,
+    bottom: y1 * view.height + 1,
+  }));
 }
 
 // Letters differ in width. A general font gives the proportions, which is close enough to mark a word.
@@ -110,9 +141,7 @@ function hitOnItem(item, start, end, view) {
   );
   const xs = corners.map((corner) => corner[0]);
   const ys = corners.map((corner) => corner[1]);
-  const left = Math.min(...xs);
-  const top = Math.min(...ys);
-  return hit(left - 2, top, Math.max(...xs) - left + 4, Math.max(...ys) - top);
+  return { left: Math.min(...xs) - 1, top: Math.min(...ys), right: Math.max(...xs) + 1, bottom: Math.max(...ys) };
 }
 
 function hitsInText(items, from, length, view) {
@@ -188,8 +217,9 @@ export async function viewPdf({ title, bytes, page = 1, from = 0, length = 0, bo
       if (outdated() || !hits.length) {
         return;
       }
-      sheet.append(...hits);
-      hits[0].scrollIntoView({ block: "center", inline: "center" });
+      const layer = highlight(hits);
+      sheet.append(layer);
+      layer.firstChild.scrollIntoView({ block: "center", inline: "center" });
     } catch {
       if (!outdated()) {
         say("This page could not be shown. Open the file in Outlook.");

@@ -113,10 +113,11 @@ export function buildMessage(mail, a, list) {
   return { content: parts.map((text) => ({ type: "text", text })), sent: sent.map((file) => file.name), left, cut };
 }
 
-/** As plain text, because a browser first asks permission for JSON and a flow does not answer that question. */
-async function callFlow(content) {
+/** signal stops it when the user no longer wants to wait. As plain text, because a browser first asks permission for JSON and a flow does not answer that question. */
+async function callFlow(content, signal) {
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), WAIT);
+  signal.addEventListener("abort", () => stop.abort());
   try {
     const answer = await fetch(currentFlow(), {
       method: "POST",
@@ -139,8 +140,8 @@ async function callFlow(content) {
   }
 }
 
-export async function askAI(content) {
-  const { ok, status, text } = await callFlow(content);
+export async function askAI(content, signal) {
+  const { ok, status, text } = await callFlow(content, signal);
   let data;
   try {
     data = JSON.parse(text);
