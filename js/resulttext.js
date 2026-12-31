@@ -1,7 +1,8 @@
 /* "Copy result": the whole result of the check as Dutch text. */
 import { splitPoints } from "./check.js";
 import { editItems } from "./edits.js";
-import { partOf } from "./rows.js";
+import { LITERATURE, partOf } from "./rows.js";
+import { withSplit } from "./split.js";
 
 const FIELDS = {
   "EP&C ref.": "EP&C-ref.",
@@ -39,14 +40,24 @@ function remark(row) {
   return row.proof && row.proof.scan ? " [uit scan]" : "";
 }
 
-/** edits are the changes of the user. */
-export function resultText(answer, items, edits) {
+/** One line with what office actions and search reports cite. */
+export function literatureText(rows) {
+  const values = rows.filter((row) => row.label === LITERATURE).map((row) => row.value + (row.doubtful ? " [controleren]" : ""));
+  return values.length ? `Geciteerde literatuur (gevonden met vaste regels): ${values.join(", ")}` : "";
+}
+
+/** edits are the changes of the user. shown holds the rows on the screen. */
+export function resultText(answer, items, edits, shown) {
   const rows = editItems(items, edits, partOf);
-  const entries = editItems(answer.entry || [], edits, () => "entry");
+  const entries = editItems(
+    answer.entry || [],
+    edits.filter((x) => x.label !== LITERATURE),
+    () => "entry",
+  );
   const used = rows.filter((row) => row.verdict !== "not_supported" && row.verdict !== "skipped");
   const role = ROLES[answer.role] || answer.role.replace(/^([A-Z]{2}) patent authority$/, "octrooi-instantie $1");
   const fields = Object.entries(FIELDS).flatMap(([field, name]) => {
-    const values = used.filter((row) => row.field === field).map((row) => row.value + remark(row));
+    const values = used.filter((row) => row.field === field).map((row) => withSplit(row.value) + remark(row));
     return values.length ? [`${name}: ${values.join(", ")}`] : [];
   });
   return [
@@ -61,8 +72,9 @@ export function resultText(answer, items, edits) {
       .map((x) => `Anderstalige bijlage ${x.source}${x.language ? ` (${x.language})` : ""}: ${x.relevant}`),
     ...list(
       "Invoer:",
-      entries.map((x) => withReason(`${x.field}: ${x.value}${remark(x)}`, x.why)),
+      entries.map((x) => withReason(`${x.field}: ${withSplit(x.value)}${remark(x)}`, x.why)),
     ),
+    literatureText(shown),
     answer.let_op && `Let op: ${answer.let_op}`,
   ]
     .filter(Boolean)

@@ -220,3 +220,9 @@ export function size(bytes) {
   }
   return bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 }
+
+/** The page of a file around a place. A form feed ends each page. */
+export function pageAt(text, at) {
+  const end = text.indexOf("\f", at);
+  return text.slice(text.lastIndexOf("\f", at - 1) + 1, end < 0 ? undefined : end);
+}

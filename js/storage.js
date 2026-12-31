@@ -43,6 +43,11 @@ export function rememberFlow(address) {
   return writeSetting(FLOW, address);
 }
 
+const LIMIT = "epc-mail-info-copilot";
+export const COPILOT_LIMITS = [8000, 16000, 100000]; // Characters that Copilot takes at once. It depends on the licence.
+export const copilotLimit = () => COPILOT_LIMITS.find((x) => String(x) === readSetting(LIMIT)) || COPILOT_LIMITS[0];
+export const chooseCopilotLimit = (value) => writeSetting(LIMIT, value);
+
 /* Answers of checks and the text of scans. */
 const STORE = "checks";
 const oldestKept = () => Date.now() - KEEP_DAYS * 864e5;

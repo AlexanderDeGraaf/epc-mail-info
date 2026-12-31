@@ -3,7 +3,7 @@ import { sourceTexts } from "./check.js";
 import { PTO, fileKind } from "./documents.js";
 import { isLetter } from "./entries.js";
 import { emailHead, openText } from "./source.js";
-import { escapeRegExp } from "./text.js";
+import { escapeRegExp, pageAt } from "./text.js";
 
 const MOST = 200;
 
@@ -38,11 +38,6 @@ const overlaps = (x, y) => x.source.name === y.source.name && x.at < y.at + y.le
 const OFFICE =
   /patent (?:and trademark )?office|patentamt|office europ\u00e9en|intellectual property (?:office|organization|administration)|international bureau|international (?:search|preliminary examin)\w+ authority|octrooicentrum|rijksdienst voor ondernemend|ip australia|\u77e5\u8bc6\u4ea7\u6743\u5c40|\u7279\u8a31\u5e81|\ud2b9\ud5c8\uccad/i;
 const isOfficialPage = (page) => OFFICE.test(page.slice(0, 600)) && !isLetter(page);
-
-function pageAt(text, at) {
-  const end = text.indexOf("\f", at);
-  return text.slice(text.lastIndexOf("\f", at - 1) + 1, end < 0 ? undefined : end);
-}
 
 const KINDS = ["official document", "attachment", "letter", "email", "email heading"];
 /** How much weight a source has, as a place in KINDS. An official document counts more than a letter, and a letter more than the email. */

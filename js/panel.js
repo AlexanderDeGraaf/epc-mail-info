@@ -2,6 +2,7 @@
 import { analyse } from "./analyse.js";
 import { openSelected, saveEdits } from "./cases.js";
 import { splitPoints } from "./check.js";
+import { copilotBox } from "./copilot.js";
 import { AGENT, fileKind, isFromAgent, isInvoice, officialDocument } from "./documents.js";
 import {
   app,
@@ -25,10 +26,11 @@ import { notice } from "./notice.js";
 import { findPatentNumbers, withoutKindCode } from "./numbers.js";
 import { technicalOptions } from "./options.js";
 import { attachmentBytes, supports } from "./outlook.js";
-import { resultText } from "./resulttext.js";
-import { REFERENCE, categoryRows, entryRows, rowsWithAI, rowsWithoutAI } from "./rows.js";
+import { literatureText, resultText } from "./resulttext.js";
+import { LITERATURE, REFERENCE, categoryRows, entryRows, literatureRows, rowsWithAI, rowsWithoutAI } from "./rows.js";
 import { searchBox } from "./search.js";
 import { showFile, showPdf, showText, sourceOf } from "./source.js";
+import { splitNode } from "./split.js";
 import { session } from "./state.js";
 import { statusBox } from "./status.js";
 import { size } from "./text.js";
@@ -42,18 +44,6 @@ const REPLIES = {
     text: "Geachte meneer, mevrouw,\n\nHartelijk dank voor uw e-mail, wij bevestigen bij deze de ontvangst.\n\nMet vriendelijke groet,",
   },
 };
-const COPILOT_PROMPT = `Vat de e-mail die nu open is kort samen in het Nederlands. Gebruik alleen de e-mail zelf, niet de bijlagen.
-
-Antwoord met deze regels. Laat een regel weg als de e-mail er niets over zegt.
-Samenvatting: 1 of 2 zinnen
-Afzender: Cli\u00ebnt, Agent, Collega of de octrooi-instantie
-Gevraagd: korte punten, wie vraagt wat
-Termijn: dd-mm-jjjj, wie moet wat doen
-Referenties en nummers: precies zoals in de e-mail
-Let op: alleen bij tegenstrijdigheden of iets dat onduidelijk is
-
-Beschrijf alleen wat er staat. Geef geen advies en reken geen termijnen uit.`;
-
 /* ---------- The info box ---------- */
 
 const PARTS = [
@@ -74,15 +64,23 @@ function editableValue(row, onChange) {
   return edit ? makeEditable(node, value, (text) => onChange(row, text), showWaiting) : node;
 }
 function changedMark(row, onChange) {
+  if (!row.edit || !row.edit.changed) {
+    return null;
+  }
   const title = `Changed by you. It was: ${row.edit.was || "not found"}. Click to put that back`;
   return markNode({ text: "changed", kind: "warn", title, open: () => onChange(row, "") });
 }
+
+const AS_WRITTEN = new Set(["Title", "Applicant", "Costs", "Deadline"]); // Numbers in these are no list.
+
+const splitOf = ({ label, value, copy: canCopy }) => (canCopy && !AS_WRITTEN.has(label) ? splitNode(value) : null);
 
 function rowNode(row, onChange) {
   const { value, old, copy: canCopy, points, marks, number, note, style, edit } = row;
   const markNodes = marks.map(markNode);
   const canFill = !value && !!edit; // "not found", which the user can fill in.
   const hasContent = value || points.length > 0;
+  const split = splitOf(row);
   return el(
     "dd",
     { className: style },
@@ -90,12 +88,29 @@ function rowNode(row, onChange) {
     old ? " " : null,
     value || canFill ? editableValue(row, onChange) : null,
     value && canCopy ? copyBadge(value) : null,
-    edit && edit.changed ? changedMark(row, onChange) : null,
+    split && split.toggle,
+    changedMark(row, onChange),
     points.length ? el("ul", { className: "points" }, ...points.map(pointNode)) : null,
     ...(value ? markNodes : []),
     number ? registerLinks(value, number.links) : null,
     note && !canFill ? el("span", { className: hasContent ? "context" : "", textContent: note }) : null,
     ...(value ? [] : markNodes),
+    split && split.list,
+  );
+}
+
+/** Closed at first, because an office action can cite a lot. */
+function literatureNode(rows, onChange) {
+  const doubtful = rows.filter((row) => row.doubtful).length;
+  const certain = rows.filter((row) => !row.doubtful);
+  const count = [certain.length, doubtful ? `${doubtful} to check` : ""].filter(Boolean).join(", ");
+  return el(
+    "details",
+    { className: "more literature", id: "literature" },
+    el("summary", { textContent: `${LITERATURE} (${count})` }),
+    el("ul", {}, ...rows.map((row) => el("li", {}, ...rowNode(row, onChange).childNodes))),
+    certain.length > 1 ? button(`Copy all ${certain.length}`, (node) => copy(certain.map((row) => row.value).join("\n"), node)) : null,
+    small("Found with fixed rules. Literature without a patent or XP number is not in this list."),
   );
 }
 
@@ -133,15 +148,20 @@ function table(rows, onChange, className = "meta") {
 function infoBox(c, rows) {
   const onChange = (row, value) => saveEdits(c, changeValue(c.mail.edits, row, value));
   const references = rows.filter((row) => row.label === REFERENCE);
+  const literature = rows.filter((row) => row.label === LITERATURE);
   const sections = PARTS.flatMap(({ name, title, note }) => {
-    const own = rows.filter((row) => row.part === name && !references.includes(row));
+    const own = rows.filter((row) => row.part === name && !references.includes(row) && !literature.includes(row));
+    const withLiterature = name === "entry" && literature.length > 0;
     const withReferences = name === "case" && references.length > 0;
-    if (!own.length && !withReferences) {
+    if (!own.length && !withReferences && !withLiterature) {
       return [];
     }
     const list = table(own, onChange, name === "asked" ? "meta stack" : "meta");
     if (withReferences) {
       list.prepend(el("dt", { textContent: REFERENCE }), referencesNode(c, references, onChange));
+    }
+    if (withLiterature) {
+      list.append(el("dd", { className: "whole" }, literatureNode(literature, onChange)));
     }
     if (note) {
       list.append(el("dd", { className: "context whole", textContent: note }));
@@ -157,12 +177,14 @@ function infoBox(c, rows) {
 function foundItem(x, open, extra = null) {
   const uncertain = /^(?:Unclear|Year)/.test(x.note || "");
   const remark = x.note || x.warn;
+  const split = splitNode(x.value);
   const showContext = x.context && x.where !== "subject" && x.context !== x.value;
   return el(
     "li",
     {},
     valueNode(x.value, open),
     uncertain ? null : copyBadge(x.value),
+    split && split.toggle,
     extra,
     x.near ? tag(`near \u201c${x.near}\u201d`, "near") : null,
     x.label ? tag(x.label) : null,
@@ -170,6 +192,7 @@ function foundItem(x, open, extra = null) {
     tag(x.where),
     registerLinks(x.value, x.links),
     showContext ? context(x.context) : null,
+    split && split.list,
   );
 }
 
@@ -271,7 +294,11 @@ function lists(c, a, check, { rows, shown, unsupported = [] }) {
   const otherDeadlines = dates.filter((x) => x.near && !x.earlier && !(check && rows.some((row) => row.value === x.value)));
   const otherDates = dates.filter((x) => !otherDeadlines.includes(x)).slice(0, 25);
   const knownNumbers = new Set(a.numbers.map((x) => withoutKindCode((x.key || x.value).toUpperCase().replace(/\s/g, ""))));
+  const cited = new Set(a.literature.map((x) => withoutKindCode(x.value)));
   const publications = a.publications.filter((x) => {
+    if (cited.has(withoutKindCode(x.value))) {
+      return false;
+    }
     const [number] = findPatentNumbers(x.value);
     return !number || !knownNumbers.has(withoutKindCode(number.std).toUpperCase().replace(/\s/g, ""));
   });
@@ -377,7 +404,11 @@ function drawPanel(c) {
   const a = analyse(mail);
   const check = c.read ? mail.check : null; // The sources of a saved check are looked up in the attachments, so those are read first.
   const result = check ? rowsWithAI(a, mail, check) : rowsWithoutAI(a, mail);
-  const rows = applyEdits([...result.rows, ...categoryRows(a, mail, check), ...entryRows(a, mail, check)], mail);
+  const rows = applyEdits(
+    [...result.rows, ...categoryRows(a, mail, check), ...entryRows(a, mail, check), ...literatureRows(a, mail)],
+    mail,
+  );
+  const asText = () => resultText(check.answer, result.items, mail.edits, rows);
   const { inView, more, count } = lists(c, a, check, result);
   const status = statusBox(c, () => c.dirty && render(c));
   const moreRows = table(rows.filter((row) => row.part === "more"));
@@ -385,9 +416,8 @@ function drawPanel(c) {
     "div",
     { className: "bar tools" },
     searchBox(c, a, rows),
-    button("Copy simple prompt for Copilot", (node) => copy(COPILOT_PROMPT, node)),
     check
-      ? button("Copy result", (node) => copy(resultText(check.answer, result.items, mail.edits), node), {
+      ? button("Copy result", (node) => copy(asText(), node), {
           title: "Copies the whole result in Dutch",
         })
       : null,
@@ -407,6 +437,7 @@ function drawPanel(c) {
       infoBox(c, rows),
       el("div", { className: "bar tools" }, ...replyButtons(a, mail, check)),
       ...inView,
+      copilotBox(c, { mail, a, check, result: asText, literature: literatureText(rows) }),
       el("details", { className: "more other", id: "other" }, el("summary", { textContent: "Other" }), tools),
       small(`Click a value to see its source, double-click to change it.${check ? "" : " Found with fixed rules, without AI."}`),
     ].filter(Boolean),

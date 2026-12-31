@@ -69,11 +69,8 @@ function attachmentText(file, text) {
   ].join("");
 }
 
-/** Text only: the email, the text of the attachments and the found data. Returns { content, sent, left, cut }. */
-export function buildMessage(mail, a, list) {
-  const to = shorten((mail.to || []).map(person).join("; "), 1000);
-  const head = `EMAIL\nSubject: ${mail.subject}\nFrom: ${person(mail.from)}\nTo: ${to}\nReceived: ${dateAndTime(receivedOn(mail))}\n\n`;
-  const data = `DATA FOUND BY THE PROGRAM\n${JSON.stringify(list)}`;
+/** The email and the text of the attachments, shortened to fit in the room. Returns { body, files: [{ file, text }], left, cut }. */
+export function fitTexts(mail, a, room) {
   const files = mail.read
     .filter((file) => file.text)
     .map((file) => ({
@@ -90,7 +87,6 @@ export function buildMessage(mail, a, list) {
   const cut = [];
 
   // The email goes first. It is only cut when the attachments need the room too, and keeps at least 60%.
-  const room = MAX_SEND - 3000 - sentLength(head) - sentLength(data);
   const needed = files.reduce((total, file) => total + sentLength(file.text) + sentLength(file.name) + HEADING, 0);
   const body = shorten(a.body, Math.max(room - needed, Math.floor(room * 0.6)));
   if (body !== a.body) {
@@ -104,13 +100,23 @@ export function buildMessage(mail, a, list) {
       cut.push(file.name);
     }
   });
-  const sent = files.filter((file) => texts.get(file));
+  const sent = files.filter((file) => texts.get(file)).map((file) => ({ file, text: texts.get(file) }));
+  return { body, files: sent, left, cut };
+}
+
+/** Text only: the email, the text of the attachments and the found data. Returns { content, sent, left, cut }. */
+export function buildMessage(mail, a, list) {
+  const to = shorten((mail.to || []).map(person).join("; "), 1000);
+  const head = `EMAIL\nSubject: ${mail.subject}\nFrom: ${person(mail.from)}\nTo: ${to}\nReceived: ${dateAndTime(receivedOn(mail))}\n\n`;
+  const data = `DATA FOUND BY THE PROGRAM\n${JSON.stringify(list)}`;
+  const room = MAX_SEND - 3000 - sentLength(head) - sentLength(data);
+  const { body, files, left, cut } = fitTexts(mail, a, room);
   const notes = [
     left.length ? `Attachments that you do not get: ${shorten(left.join("; "), 1500)}\n\n` : "",
     cut.length ? `Only the first part is included of: ${shorten(cut.join("; "), 1000)}\n\n` : "",
   ].join("");
-  const parts = [head + body, ...sent.map((file) => attachmentText(file, texts.get(file))), notes + data];
-  return { content: parts.map((text) => ({ type: "text", text })), sent: sent.map((file) => file.name), left, cut };
+  const parts = [head + body, ...files.map(({ file, text }) => attachmentText(file, text)), notes + data];
+  return { content: parts.map((text) => ({ type: "text", text })), sent: files.map(({ file }) => file.name), left, cut };
 }
 
 /** signal stops it when the user no longer wants to wait. As plain text, because a browser first asks permission for JSON and a flow does not answer that question. */

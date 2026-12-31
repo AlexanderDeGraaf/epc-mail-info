@@ -2,6 +2,7 @@ import { findDates } from "./dates.js";
 import { OUTGOING, PTO, findTopics, officialDocument } from "./documents.js";
 import { findEntries } from "./entries.js";
 import { collect, findLabelled, findNumbers, findOtherRefs, findOwnRefs, findPeriods, findPublications, findTabled } from "./find.js";
+import { findLiterature } from "./literature.js";
 import { asksReceipt, findAsks, findPostItem, findSpeaker, message, overview } from "./overview.js";
 import { escapeRegExp, isDutch, splitQuoted, tidyBody } from "./text.js";
 
@@ -83,6 +84,7 @@ export function analyse(mail) {
       .filter((x, i, l) => !x.table || !l.some((y) => !y.table && y.label === x.label)),
     periods: collect(spoken.concat(files), findPeriods).slice(0, 12),
     publications: collect(files, findPublications).slice(0, 60),
+    literature: findLiterature(files),
     entries:
       view.kind === OUTGOING || post
         ? []

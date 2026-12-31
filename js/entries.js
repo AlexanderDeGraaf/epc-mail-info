@@ -1,6 +1,7 @@
 /* Data that someone probably has to enter in the case system: something has happened, or a reference must be used. Only sentences that say so. */
 import { findDates } from "./dates.js";
 import { OWN, findLabelled, findNumbers } from "./find.js";
+import { findRanges } from "./split.js";
 import { bare, sentences } from "./text.js";
 
 const USE_REF =
@@ -114,6 +115,16 @@ function readFilingDocument(text, top) {
   ];
 }
 
+/** Several numbers in one go, mostly the name numbers of inventors, applicants or contacts. */
+function readRanges(text, refs) {
+  return findRanges(text)
+    .filter((x) => !refs.some((ref) => ref.value.includes(x.value)))
+    .map((x) => {
+      const isName = /\b(?:naam|name|relatie|contact|person)[\s-]?(?:nummers?|numbers?|nos?\b)[^\d\n]{0,40}$/i.test(text.slice(0, x.at));
+      return { ...x, field: isName ? "Name numbers" : "Numbers", why: "", isRange: true };
+    });
+}
+
 /** refs: the references of the sender in the email, for "please quote our reference" without the reference itself. */
 export function findEntries(sources, refs) {
   const entries = [];
@@ -143,7 +154,7 @@ export function findEntries(sources, refs) {
             add({ field: "Their reference", why, value: refs[0].value, raw: refs[0].raw, at: refs[0].at }, refs[0].src);
           }
         }
-        readEvent(text).forEach((entry) => add({ ...entry, at: at + entry.at }, src));
+        [...readEvent(text), ...readRanges(text, refs)].forEach((entry) => add({ ...entry, at: at + entry.at }, src));
       });
     if (isFilingDocument) {
       readFilingDocument(src.text, top).forEach((entry) => add(entry, src));

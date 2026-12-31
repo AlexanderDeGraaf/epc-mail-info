@@ -1,5 +1,5 @@
 /* The version and the limits. The version also stands in mailinfo.html and manifest.xml: tools/pack.sh checks that they are the same. */
-export const VERSION = "1.19.0";
+export const VERSION = "1.21.0";
 export const START_LIMIT = 15000; // Milliseconds that Outlook gets to start.
 export const WAIT = 125000; // Milliseconds for an answer of the AI.
 export const KEEP_DAYS = 7; // For answers of the AI and the text of scans.

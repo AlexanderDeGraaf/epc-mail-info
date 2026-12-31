@@ -24,6 +24,9 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.4 "Sego
 .reference { flex: 1; min-width: 0; line-height: 19px; overflow-wrap: anywhere; } .reference strong { font-size: 15px; }
 .version { font-size: 11px; line-height: 18px; color: var(--muted); }
 .pager { display: flex; align-items: center; gap: 6px; margin-top: 2px; } .pager button { padding: 0 8px; line-height: 18px; }
+.split ul { list-style: none; margin: 3px 0; padding: 0; } .split li { border: 0; padding: 1px 0; } .split li.copied::after { content: "\2713"; margin-left: 6px; color: var(--ok-ink); } .split > .tag { margin: 0 6px 0 0; }
+.copilot { margin-top: 10px; } .copilot a { color: var(--link); } .copilot select { max-width: 100%; min-width: 0; flex: 1 1 120px; } .copilot p { margin: 2px 0 0; } .copilot .warning { color: var(--warn-ink); }
+.literature summary { border: 0; padding-top: 2px; }
 .edit { font: inherit; font-weight: 600; width: 100%; padding: 2px 5px; resize: vertical; color: inherit; background: var(--bg); border: 1px solid var(--link); border-radius: 3px; }
 .sure { margin-top: 6px; padding: 6px 8px; border-left: 3px solid #b25000; } .sure .bar { margin-top: 5px; }
 h2, summary { font-size: 13px; font-weight: 600; margin: 0 0 2px; padding-top: 7px; border-top: 1px solid var(--line); }

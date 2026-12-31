@@ -3,7 +3,7 @@ import { forgetResults } from "./cases.js";
 import { KEEP_DAYS } from "./config.js";
 import { button, context, el, small } from "./dom.js";
 import { reportButton } from "./notice.js";
-import { currentFlow, rememberFlow } from "./storage.js";
+import { COPILOT_LIMITS, chooseCopilotLimit, copilotLimit, currentFlow, rememberFlow } from "./storage.js";
 import { chooseLook, currentLook } from "./theme.js";
 import { canUseWindow, chooseWindow, wantsWindow } from "./window.js";
 
@@ -44,6 +44,17 @@ function lookChoice() {
   return el("label", {}, "Look ", select);
 }
 
+function limitChoice() {
+  const select = el(
+    "select",
+    {},
+    ...COPILOT_LIMITS.map((x) => el("option", { value: String(x), textContent: `${x.toLocaleString("en")} characters` })),
+  );
+  select.value = String(copilotLimit());
+  select.onchange = () => chooseCopilotLimit(select.value);
+  return el("label", { title: "Longer texts are copied in parts. Choose more when Copilot accepts it" }, "Copilot takes ", select);
+}
+
 function windowChoice() {
   const box = el("input", { type: "checkbox", checked: wantsWindow() });
   box.onchange = () => chooseWindow(box.checked);
@@ -78,6 +89,7 @@ export function technicalOptions(c, status) {
     { className: "more tech wide", id: "tech", ontoggle: showConnection },
     el("summary", { textContent: "Technical options" }),
     lookChoice(),
+    limitChoice(),
     el("div", { className: "bar", hidden: !c.mail.check || !!c.asked }, again),
     small(
       "Something wrong? Copy a report and send it to the administrator. It holds versions, times, sizes and errors, and no names, numbers or text from the email.",

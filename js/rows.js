@@ -297,6 +297,31 @@ export function rowsWithAI(a, mail, check) {
 /* ---------- With and without AI. check is null as long as there is no answer. ---------- */
 
 /** Data for Patricia. An answer from before this part existed keeps what the rules found. */
+export const LITERATURE = "Cited literature";
+/** Found with fixed rules, also after the check: the AI does not list the literature. */
+export function literatureRows(a, mail) {
+  const files = new Set(a.literature.flatMap((x) => x.places.map((y) => y.name)));
+  return a.literature.map((x) => {
+    const pages = x.places.slice(0, 6).map((y) => `${files.size > 1 ? `${y.name} ` : ""}p. ${y.page}`);
+    const [number] = findPatentNumbers(x.value);
+    return row("entry", LITERATURE, x.value, {
+      note: [x.label, pages.join(", ")].filter(Boolean).join(", "),
+      open: sourceOf(x, mail, a),
+      marks: [
+        ...(x.like
+          ? [{ text: `looks like ${x.like}, check`, kind: "warn", title: "One digit differs. The scan was perhaps read wrong" }]
+          : []),
+        ...(x.src.from.scan && !x.like ? [SCAN] : []),
+      ],
+      number: number ? { links: number.links.filter((y) => y.id === "esp") } : null,
+      doubtful: !!x.like,
+    });
+  });
+}
+
+/** The rules know these for certain, so they stay when the AI does not mention them. */
+const missedRanges = (a, answer) => a.entries.filter((x) => x.isRange && !answer.some((y) => y.value.includes(/\d+/.exec(x.value)[0])));
+
 export function entryRows(a, mail, check) {
   const answer = check && check.answer.entry;
   const fromAI = (x) => {
@@ -313,7 +338,7 @@ export function entryRows(a, mail, check) {
     };
   };
   const fromRules = (x) => ({ ...x, open: sourceOf(x, mail, a), scan: !!(x.src.from && x.src.from.scan) });
-  const entries = answer ? markConflicts(answer.map(fromAI)) : a.entries.map(fromRules);
+  const entries = answer ? [...markConflicts(answer.map(fromAI)), ...missedRanges(a, answer).map(fromRules)] : a.entries.map(fromRules);
   return entries.map((x) =>
     row("entry", x.field, x.value, {
       note: x.why + (x.also.length ? `, also in ${x.also.join(", ")}` : ""),

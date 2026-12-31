@@ -189,8 +189,10 @@ export function findPublications(text) {
     /(?:\b(D\d{1,2})\s*[:=.)\-]?\s*)?\b(US|EP|WO|CN|JP|KR|DE|GB|FR|NL|CA|AU|TW)[\s-]?((?:19|20)\d{2}\s?[\/-]?\s?\d{5,8}|\d{2}\/\d{5}|\d{1,3}(?:[ ,.]\d{3}){2,3}|\d{6,9})(?:\s?([ABCUY]\d?))?(?![\d.]*\d)\b/g,
     text,
     (m) => {
-      const n = m[3].replace(/\D/g, "");
       const c = m[2];
+      const digits = m[3].replace(/\D/g, "");
+      // The EPO writes US 2099/011220 for US 2099/0011220.
+      const n = c === "US" && /^(?:19|20)\d{8}$/.test(digits) ? `${digits.slice(0, 4)}0${digits.slice(4)}` : digits;
       if (
         (c === "EP" && n.length !== 7) ||
         (c === "WO" && n.length < 7) ||

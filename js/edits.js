@@ -25,7 +25,8 @@ function changedRow(row, edit, mail) {
     old: "",
     copy: true,
     marks: [],
-    number: row.label === "Number" ? findPatentNumbers(edit.value)[0] : null,
+    number: /^(?:Number|Cited literature)$/.test(row.label) ? findPatentNumbers(edit.value)[0] : null,
+    doubtful: false,
     edit: { was: edit.was, changed: true },
   };
 }
